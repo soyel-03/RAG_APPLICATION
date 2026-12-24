@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "DocuMind AI"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
+    ENABLE_DOCS: bool = False
 
     # Gemini API
     GEMINI_API_KEY: str = ""

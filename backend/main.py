@@ -17,10 +17,14 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    show_docs = settings.ENABLE_DOCS or settings.DEBUG
     app = FastAPI(
         title=settings.APP_NAME,
         version=settings.APP_VERSION,
         description="DocuMind AI — Intelligent RAG Document Question-Answering API",
+        docs_url="/docs" if show_docs else None,
+        redoc_url="/redoc" if show_docs else None,
+        openapi_url="/openapi.json" if show_docs else None,
         lifespan=lifespan,
     )
 
