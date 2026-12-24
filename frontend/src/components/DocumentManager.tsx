@@ -208,7 +208,10 @@ export function DocumentManager({
                           <AlertCircle className="h-3.5 w-3.5" /> Failed
                         </span>
                       ) : (
-                        <span className="text-amber-500">{doc.processing_status}</span>
+                        <span className="inline-flex items-center gap-1 text-amber-500">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {doc.processing_status === "uploaded" ? "Queued..." : "Processing..."}
+                        </span>
                       )}
                     </div>
                     {doc.error_message && (

@@ -1,7 +1,47 @@
 from typing import List, Optional
 from sqlalchemy.orm import Session
 
-from app.database.models import ChatMessage, ChatSession, Document, utc_now
+from app.database.models import ChatMessage, ChatSession, Document, User, Workspace, utc_now
+
+
+class UserRepository:
+    def __init__(self, db: Session):
+        self.db = db
+
+    def get_by_email(self, email: str) -> Optional[User]:
+        return self.db.query(User).filter(User.email == email.lower().strip()).first()
+
+    def get_by_id(self, user_id: str) -> Optional[User]:
+        return self.db.query(User).filter(User.id == user_id).first()
+
+    def create_user_with_workspace(
+        self, email: str, full_name: str, hashed_password: str
+    ) -> tuple[User, Workspace]:
+        user = User(
+            email=email.lower().strip(),
+            full_name=full_name.strip(),
+            hashed_password=hashed_password,
+        )
+        self.db.add(user)
+        self.db.flush()
+
+        workspace = Workspace(
+            owner_id=user.id,
+            name=f"{user.full_name}'s Workspace",
+        )
+        self.db.add(workspace)
+        self.db.commit()
+        self.db.refresh(user)
+        self.db.refresh(workspace)
+        return user, workspace
+
+    def get_primary_workspace(self, user_id: str) -> Optional[Workspace]:
+        return (
+            self.db.query(Workspace)
+            .filter(Workspace.owner_id == user_id)
+            .order_by(Workspace.created_at.asc())
+            .first()
+        )
 
 
 class DocumentRepository:

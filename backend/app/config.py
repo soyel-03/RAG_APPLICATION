@@ -1,7 +1,11 @@
 from functools import lru_cache
 from pathlib import Path
+import secrets
 from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_EPHEMERAL_JWT_SECRET = secrets.token_urlsafe(48)
 
 
 class Settings(BaseSettings):
@@ -14,7 +18,7 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "DocuMind AI"
-    APP_VERSION: str = "1.0.0"
+    APP_VERSION: str = "1.1.0"
     DEBUG: bool = False
     ENABLE_DOCS: bool = False
 
@@ -22,6 +26,11 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_CHAT_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+
+    # Authentication (JWT)
+    JWT_SECRET_KEY: str = ""
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080  # 7 days
 
     # ChromaDB
     CHROMA_PERSIST_DIRECTORY: str = "../storage/chroma"
@@ -38,7 +47,9 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = 1000
     CHUNK_OVERLAP: int = 200
     RETRIEVAL_TOP_K: int = 6
-    RETRIEVAL_SCORE_THRESHOLD: float = 0.25
+    RETRIEVAL_SCORE_THRESHOLD: float = 0.20
+    RETRIEVAL_HYBRID_ALPHA: float = 0.70
+    RETRIEVAL_ENABLE_RERANKING: bool = True
 
     # Security & CORS
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
@@ -47,8 +58,9 @@ class Settings(BaseSettings):
     # OCR
     TESSERACT_CMD: str = ""
 
-    # Default single-user workspace
-    DEFAULT_WORKSPACE_ID: str = "default-workspace"
+    @property
+    def jwt_secret(self) -> str:
+        return self.JWT_SECRET_KEY or _EPHEMERAL_JWT_SECRET
 
     @property
     def cors_origins_list(self) -> List[str]:

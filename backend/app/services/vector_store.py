@@ -126,6 +126,45 @@ class VectorStoreService:
             )
         return items
 
+    def get_workspace_chunks(
+        self,
+        workspace_id: str,
+        document_ids: Optional[List[str]] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        """Fetch stored chunks for a workspace (used for BM25 hybrid retrieval)."""
+        count = self.collection.count()
+        if count == 0:
+            return []
+
+        if document_ids:
+            where_filter: Dict[str, Any] = {
+                "$and": [
+                    {"workspace_id": {"$eq": workspace_id}},
+                    {"document_id": {"$in": document_ids}},
+                ]
+            }
+        else:
+            where_filter = {"workspace_id": {"$eq": workspace_id}}
+
+        results = self.collection.get(
+            where=where_filter,
+            limit=min(limit, count),
+            include=["documents", "metadatas"],
+        )
+        ids = results.get("ids") or []
+        docs = results.get("documents") or []
+        metas = results.get("metadatas") or []
+
+        return [
+            {
+                "chunk_id": cid,
+                "text": text,
+                "metadata": meta or {},
+            }
+            for cid, text, meta in zip(ids, docs, metas)
+        ]
+
     def delete_by_document(self, document_id: str, workspace_id: str) -> None:
         self.collection.delete(
             where={

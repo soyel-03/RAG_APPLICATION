@@ -13,11 +13,13 @@ import {
   Check,
   X,
   FolderOpen,
+  LogOut,
 } from "lucide-react";
-import { ChatSession } from "@/types";
+import { ChatSession, UserProfile } from "@/types";
 import { useTheme } from "./ThemeProvider";
 
 interface SidebarProps {
+  user: UserProfile;
   chats: ChatSession[];
   activeChatId: string | null;
   activeView: "chat" | "documents";
@@ -27,10 +29,12 @@ interface SidebarProps {
   onRenameChat: (chatId: string, title: string) => void;
   onDeleteChat: (chatId: string) => void;
   onOpenSettings: () => void;
+  onLogout: () => void;
   documentCount: number;
 }
 
 export function Sidebar({
+  user,
   chats,
   activeChatId,
   activeView,
@@ -40,6 +44,7 @@ export function Sidebar({
   onRenameChat,
   onDeleteChat,
   onOpenSettings,
+  onLogout,
   documentCount,
 }: SidebarProps) {
   const { theme, toggleTheme } = useTheme();
@@ -188,21 +193,40 @@ export function Sidebar({
       </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between border-t border-zinc-200 p-3 dark:border-zinc-800">
-        <button
-          onClick={onOpenSettings}
-          className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-        >
-          <Settings className="h-4 w-4" />
-          Settings
-        </button>
-        <button
-          onClick={toggleTheme}
-          title="Toggle theme"
-          className="rounded-lg p-1.5 text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-        >
-          {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-        </button>
+      <div className="border-t border-zinc-200 p-3 dark:border-zinc-800">
+        <div className="mb-2 flex items-center justify-between px-1">
+          <div className="min-w-0">
+            <p className="truncate text-xs font-medium text-zinc-800 dark:text-zinc-200">
+              {user.full_name}
+            </p>
+            <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+              {user.email}
+            </p>
+          </div>
+          <button
+            onClick={onLogout}
+            title="Sign out"
+            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-red-500 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="flex items-center justify-between">
+          <button
+            onClick={onOpenSettings}
+            className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          >
+            <Settings className="h-4 w-4" />
+            Settings
+          </button>
+          <button
+            onClick={toggleTheme}
+            title="Toggle theme"
+            className="rounded-lg p-1.5 text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+          >
+            {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+        </div>
       </div>
     </aside>
   );

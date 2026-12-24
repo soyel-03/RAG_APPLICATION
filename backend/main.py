@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import chat, chats, documents, health, summaries
+from app.api import auth, chat, chats, documents, health, summaries
 from app.config import get_settings
 from app.database.connection import init_db
 from app.middleware.rate_limit import RateLimitMiddleware
@@ -39,6 +39,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(health.router)
+    app.include_router(auth.router)
     app.include_router(documents.router)
     app.include_router(chats.router)
     app.include_router(chat.router)

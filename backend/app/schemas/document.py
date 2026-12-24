@@ -19,6 +19,17 @@ class DocumentOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class DocumentStatusOut(BaseModel):
+    id: str
+    processing_status: str
+    chunk_count: int
+    page_count: Optional[int] = None
+    error_message: Optional[str] = None
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class DocumentUploadResponse(BaseModel):
     documents: List[DocumentOut]
     message: str

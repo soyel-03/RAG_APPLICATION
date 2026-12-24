@@ -1,5 +1,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+import uuid
+
 import fitz
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
@@ -12,6 +14,17 @@ from app.services.retrieval_service import RetrievalService
 from app.services.vector_store import VectorStoreService
 from app.utils.file_validation import sanitize_filename, validate_file_content
 from main import app
+
+
+def _register_user(client: TestClient, prefix: str) -> tuple[str, dict]:
+    email = f"{prefix}_{uuid.uuid4().hex[:8]}@example.com"
+    res = client.post(
+        "/api/auth/register",
+        json={"email": email, "full_name": f"User {prefix}", "password": "Password123!"},
+    )
+    assert res.status_code == 201, res.text
+    token = res.json()["access_token"]
+    return token, {"Authorization": f"Bearer {token}"}
 
 
 def test_file_validation_and_sanitization():
@@ -34,14 +47,12 @@ def test_file_validation_and_sanitization():
 
 
 def test_pdf_docx_txt_extraction(tmp_path: Path):
-    # TXT
     txt_file = tmp_path / "sample.txt"
     txt_file.write_text("DocuMind AI is a RAG system.\n\nIt uses ChromaDB and Gemini.", encoding="utf-8")
     txt_pages = extract_document_pages(str(txt_file), "txt")
     assert len(txt_pages) == 1
     assert "ChromaDB" in txt_pages[0].text
 
-    # PDF
     pdf_file = tmp_path / "sample.pdf"
     doc = fitz.open()
     page = doc.new_page()
@@ -53,7 +64,6 @@ def test_pdf_docx_txt_extraction(tmp_path: Path):
     assert pdf_pages[0].page_number == 1
     assert "PyMuPDF" in pdf_pages[0].text
 
-    # DOCX
     docx_file = tmp_path / "sample.docx"
     d = DocxDocument()
     d.add_paragraph("DOCX extraction preserves paragraphs cleanly.")
@@ -85,22 +95,20 @@ def test_chromadb_insert_retrieve_workspace_isolation_and_delete(tmp_path: Path,
     inserted = store.upsert_chunks(chunks, embeddings, workspace_id="ws-a")
     assert inserted == 1
 
-    # Query in ws-a succeeds
     hits = store.query([0.9, 0.1, 0.0, 0.0], workspace_id="ws-a", top_k=3)
     assert len(hits) == 1
     assert hits[0]["metadata"]["filename"] == "quantum.pdf"
 
-    # Query in ws-b is isolated
+    # Cross-workspace isolation
     hits_b = store.query([0.9, 0.1, 0.0, 0.0], workspace_id="ws-b", top_k=3)
     assert len(hits_b) == 0
 
-    # Delete document
     store.delete_by_document("doc-1", workspace_id="ws-a")
     hits_after = store.query([0.9, 0.1, 0.0, 0.0], workspace_id="ws-a", top_k=3)
     assert len(hits_after) == 0
 
 
-def test_rag_pipeline_grounded_and_fallback():
+def test_hybrid_bm25_and_semantic_rag_pipeline():
     mock_embed = MagicMock()
     mock_embed.embed_query.return_value = [1.0, 0.0, 0.0]
 
@@ -113,6 +121,18 @@ def test_rag_pipeline_grounded_and_fallback():
             "similarity": 0.92,
         }
     ]
+    mock_store.get_workspace_chunks.return_value = [
+        {
+            "chunk_id": "doc-1_chunk_0",
+            "text": "DocuMind AI uses ChromaDB for persistent vector storage.",
+            "metadata": {"document_id": "doc-1", "filename": "arch.md", "chunk_index": 0},
+        },
+        {
+            "chunk_id": "doc-2_chunk_0",
+            "text": "The XYZ987 protocol defines offline retry limits.",
+            "metadata": {"document_id": "doc-2", "filename": "protocol.txt", "chunk_index": 0},
+        },
+    ]
 
     mock_llm = MagicMock()
     mock_llm.contextualize_query.return_value = "What vector DB does DocuMind use?"
@@ -124,32 +144,76 @@ def test_rag_pipeline_grounded_and_fallback():
     assert len(res["citations"]) == 1
     assert res["citations"][0]["filename"] == "arch.md"
 
-    # Unsupported question -> fallback with 0 citations
+    # Exact BM25 keyword match even when semantic similarity is 0
     mock_store.query.return_value = []
+    bm25_hits = RetrievalService(mock_embed, mock_store).retrieve("XYZ987 protocol", "ws-1")
+    assert len(bm25_hits) == 1
+    assert bm25_hits[0]["chunk_id"] == "doc-2_chunk_0"
+
+    # Unsupported question -> fallback with 0 citations
+    mock_store.get_workspace_chunks.return_value = []
     res_empty = rag.answer_question("What is the capital of Mars?", "ws-1", [])
     assert res_empty["answer"] == FALLBACK_RESPONSE
     assert res_empty["citations"] == []
 
 
-def test_api_health_and_chat_crud():
-    with TestClient(app) as client:
-        r = client.get("/health")
-        assert r.status_code == 200
-        assert r.json()["status"] == "ok"
+def test_auth_and_cross_user_isolation(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", str(tmp_path / "chroma_auth"))
+    monkeypatch.setenv("UPLOAD_DIRECTORY", str(tmp_path / "uploads_auth"))
+    from app.config import get_settings
+    get_settings.cache_clear()
 
-        c = client.post("/api/chats", json={"title": "Test Session"})
+    with TestClient(app) as client:
+        # Unauthenticated requests must fail with 401
+        assert client.get("/api/documents").status_code == 401
+        assert client.get("/api/chats").status_code == 401
+        assert client.post("/api/chat", json={"question": "hi"}).status_code == 401
+
+        _, headers_a = _register_user(client, "alice")
+        _, headers_b = _register_user(client, "bob")
+
+        # User A creates a chat
+        c = client.post("/api/chats", json={"title": "Alice Private Chat"}, headers=headers_a)
         assert c.status_code == 200
         chat_id = c.json()["id"]
 
-        listed = client.get("/api/chats")
-        assert any(item["id"] == chat_id for item in listed.json())
+        # User B cannot read, rename, or delete User A's chat
+        assert client.get(f"/api/chats/{chat_id}", headers=headers_b).status_code == 404
+        assert client.patch(f"/api/chats/{chat_id}", json={"title": "Hacked"}, headers=headers_b).status_code == 404
+        assert client.delete(f"/api/chats/{chat_id}", headers=headers_b).status_code == 404
 
-        renamed = client.patch(f"/api/chats/{chat_id}", json={"title": "Renamed Session"})
-        assert renamed.status_code == 200
-        assert renamed.json()["title"] == "Renamed Session"
+        # User A uploads a document (mock embedding so no external Gemini call needed)
+        with patch("app.api.documents.EmbeddingService.embed_texts", return_value=[[0.1, 0.2, 0.3]]):
+            up = client.post(
+                "/api/documents/upload",
+                files={"files": ("alice_secret.txt", b"Alice confidential notes about Project Orion.", "text/plain")},
+                headers=headers_a,
+            )
+        assert up.status_code == 202
+        doc_id = up.json()["documents"][0]["id"]
 
-        deleted = client.delete(f"/api/chats/{chat_id}")
-        assert deleted.status_code == 200
+        # Status endpoint reflects completed background processing
+        st = client.get(f"/api/documents/{doc_id}/status", headers=headers_a)
+        assert st.status_code == 200
+        assert st.json()["processing_status"] == "completed"
+
+        # User B cannot see, check status, delete, or query User A's document
+        assert client.get("/api/documents", headers=headers_b).json() == []
+        assert client.get(f"/api/documents/{doc_id}", headers=headers_b).status_code == 404
+        assert client.get(f"/api/documents/{doc_id}/status", headers=headers_b).status_code == 404
+        assert client.delete(f"/api/documents/{doc_id}", headers=headers_b).status_code == 404
+        assert (
+            client.post(
+                "/api/chat",
+                json={"question": "Tell me about Project Orion", "document_ids": [doc_id]},
+                headers=headers_b,
+            ).status_code
+            == 404
+        )
+
+        # User A can delete their own document and chat
+        assert client.delete(f"/api/documents/{doc_id}", headers=headers_a).status_code == 200
+        assert client.delete(f"/api/chats/{chat_id}", headers=headers_a).status_code == 200
 
 
 def test_embedding_service_fails_fast_without_api_key(monkeypatch):

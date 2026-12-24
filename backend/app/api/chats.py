@@ -4,35 +4,43 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
 from app.database.connection import get_db
 from app.database.repository import ChatRepository
 from app.schemas.chat import ChatCreate, ChatDetailOut, ChatMessageOut, ChatOut, ChatRename, CitationOut
+from app.services.auth_service import AuthContext, get_current_user
 
 router = APIRouter(prefix="/api/chats", tags=["Chats"])
 
 
 @router.post("", response_model=ChatOut)
-def create_chat(payload: ChatCreate, db: Session = Depends(get_db)):
-    settings = get_settings()
+def create_chat(
+    payload: ChatCreate,
+    current_user: AuthContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     repo = ChatRepository(db)
-    chat = repo.create_chat(settings.DEFAULT_WORKSPACE_ID, title=payload.title)
+    chat = repo.create_chat(current_user.workspace_id, title=payload.title)
     return ChatOut.model_validate(chat)
 
 
 @router.get("", response_model=List[ChatOut])
-def list_chats(db: Session = Depends(get_db)):
-    settings = get_settings()
+def list_chats(
+    current_user: AuthContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     repo = ChatRepository(db)
-    chats = repo.list_chats(settings.DEFAULT_WORKSPACE_ID)
+    chats = repo.list_chats(current_user.workspace_id)
     return [ChatOut.model_validate(c) for c in chats]
 
 
 @router.get("/{chat_id}", response_model=ChatDetailOut)
-def get_chat(chat_id: str, db: Session = Depends(get_db)):
-    settings = get_settings()
+def get_chat(
+    chat_id: str,
+    current_user: AuthContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     repo = ChatRepository(db)
-    chat = repo.get_chat(chat_id, settings.DEFAULT_WORKSPACE_ID)
+    chat = repo.get_chat(chat_id, current_user.workspace_id)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found.")
 
@@ -67,20 +75,27 @@ def get_chat(chat_id: str, db: Session = Depends(get_db)):
 
 
 @router.patch("/{chat_id}", response_model=ChatOut)
-def rename_chat(chat_id: str, payload: ChatRename, db: Session = Depends(get_db)):
-    settings = get_settings()
+def rename_chat(
+    chat_id: str,
+    payload: ChatRename,
+    current_user: AuthContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     repo = ChatRepository(db)
-    chat = repo.rename_chat(chat_id, settings.DEFAULT_WORKSPACE_ID, payload.title)
+    chat = repo.rename_chat(chat_id, current_user.workspace_id, payload.title)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found.")
     return ChatOut.model_validate(chat)
 
 
 @router.delete("/{chat_id}")
-def delete_chat(chat_id: str, db: Session = Depends(get_db)):
-    settings = get_settings()
+def delete_chat(
+    chat_id: str,
+    current_user: AuthContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     repo = ChatRepository(db)
-    deleted = repo.delete_chat(chat_id, settings.DEFAULT_WORKSPACE_ID)
+    deleted = repo.delete_chat(chat_id, current_user.workspace_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Chat not found.")
     return {"deleted": True, "chat_id": chat_id}

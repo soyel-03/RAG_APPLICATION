@@ -14,10 +14,11 @@ import {
   Sparkles,
   User,
   Check,
+  PanelRightOpen,
   AlertCircle,
   AlertTriangle,
 } from "lucide-react";
-import { AnswerStyle, ChatMessage } from "@/types";
+import { AnswerStyle, ChatMessage, Citation } from "@/types";
 
 const SUGGESTED_QUESTIONS = [
   "Summarise this document.",
@@ -33,6 +34,8 @@ interface ChatInterfaceProps {
   answerStyle: AnswerStyle;
   onChangeAnswerStyle: (style: AnswerStyle) => void;
   onSendMessage: (question: string) => Promise<void>;
+  onSelectCitation: (citation: Citation) => void;
+  onToggleSourcePanel: () => void;
   hasDocuments: boolean;
   onGoToDocuments: () => void;
   geminiConfigured?: boolean;
@@ -45,6 +48,8 @@ export function ChatInterface({
   answerStyle,
   onChangeAnswerStyle,
   onSendMessage,
+  onSelectCitation,
+  onToggleSourcePanel,
   hasDocuments,
   onGoToDocuments,
   geminiConfigured = true,
@@ -111,6 +116,13 @@ export function ChatInterface({
               Export
             </button>
           )}
+          <button
+            onClick={onToggleSourcePanel}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          >
+            <PanelRightOpen className="h-3.5 w-3.5" />
+            Sources
+          </button>
         </div>
       </div>
 
@@ -200,7 +212,21 @@ export function ChatInterface({
                   )}
 
                   {msg.role === "assistant" && (
-                    <div className="mt-2 flex items-center justify-end border-t border-zinc-100 pt-2 dark:border-zinc-800">
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-2 dark:border-zinc-800">
+                      <div className="flex flex-wrap gap-1.5">
+                        {msg.citations?.map((cite) => (
+                          <button
+                            key={cite.chunk_id}
+                            onClick={() => onSelectCitation(cite)}
+                            className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
+                          >
+                            Source {cite.source_number}: {cite.filename}
+                            {cite.page_number !== null && cite.page_number !== undefined
+                              ? ` (p.${cite.page_number})`
+                              : ""}
+                          </button>
+                        ))}
+                      </div>
                       <button
                         onClick={() => handleCopy(msg.id, msg.content)}
                         className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
