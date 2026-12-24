@@ -1,0 +1,31 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./backend/.env
+    environment:
+      - CHROMA_PERSIST_DIRECTORY=/app/storage/chroma
+      - UPLOAD_DIRECTORY=/app/storage/uploads
+      - DATABASE_URL=sqlite:////app/storage/documind.db
+    volumes:
+      - documind_storage:/app/storage
+
+  frontend:
+    image: node:22-alpine
+    working_dir: /app
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+    volumes:
+      - ./frontend:/app
+    command: sh -c "npm install && npm run build && npm run start"
+    depends_on:
+      - backend
+
+volumes:
+  documind_storage:
