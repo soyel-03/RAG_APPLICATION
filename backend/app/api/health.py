@@ -9,6 +9,17 @@ from app.services.vector_store import VectorStoreService
 router = APIRouter(tags=["Health & Settings"])
 
 
+@router.get("/")
+def root():
+    return {
+        "status": "ok",
+        "service": "DocuMind AI",
+        "docs": "/docs",
+        "health": "/health",
+        "ready": "/ready",
+    }
+
+
 @router.get("/health")
 def health():
     return {"status": "ok", "service": "DocuMind AI"}
