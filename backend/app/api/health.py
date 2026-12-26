@@ -1,5 +1,7 @@
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter
-from sqlalchemy import text
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, text
 
 from app.config import get_settings
 from app.database.connection import SessionLocal
@@ -29,12 +31,18 @@ def health():
 def worker_health():
     settings = get_settings()
     counts = {"queued": 0, "processing": 0, "completed": 0, "failed": 0}
+    active_workers: list[dict] = []
+    stale_workers = 0
+    db_ok = False
+
     try:
-        from app.database.models import IngestionJob
-        from sqlalchemy import func
+        from app.database.models import IngestionJob, WorkerHeartbeat
 
         db = SessionLocal()
         try:
+            db.execute(text("SELECT 1"))
+            db_ok = True
+
             rows = (
                 db.query(IngestionJob.status, func.count(IngestionJob.id))
                 .group_by(IngestionJob.status)
@@ -42,17 +50,55 @@ def worker_health():
             )
             for status_name, cnt in rows:
                 counts[str(status_name)] = int(cnt)
+
+            now = datetime.now(timezone.utc)
+            cutoff = now - timedelta(seconds=settings.WORKER_STALE_THRESHOLD_SECONDS)
+            workers = db.query(WorkerHeartbeat).filter(WorkerHeartbeat.status == "active").all()
+            for w in workers:
+                last_seen = w.last_seen_at
+                if last_seen.tzinfo is None:
+                    last_seen = last_seen.replace(tzinfo=timezone.utc)
+                if last_seen >= cutoff:
+                    active_workers.append(
+                        {
+                            "worker_id": w.worker_id,
+                            "mode": w.mode,
+                            "concurrency": w.concurrency,
+                            "last_seen_at": last_seen.isoformat(),
+                        }
+                    )
+                else:
+                    stale_workers += 1
         finally:
             db.close()
     except Exception:
-        return {"status": "degraded", "worker_mode": settings.WORKER_MODE, "queue": counts}
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "database": False,
+                "worker_mode": settings.WORKER_MODE,
+                "active_workers": 0,
+                "stale_workers": 0,
+                "workers": [],
+                "queue": counts,
+            },
+        )
 
-    return {
-        "status": "ok",
+    is_healthy = db_ok and len(active_workers) > 0
+    payload = {
+        "status": "ok" if is_healthy else "degraded",
+        "database": db_ok,
         "worker_mode": settings.WORKER_MODE,
-        "concurrency": settings.INGESTION_WORKERS,
+        "active_workers": len(active_workers),
+        "stale_workers": stale_workers,
+        "stale_threshold_seconds": settings.WORKER_STALE_THRESHOLD_SECONDS,
+        "workers": active_workers,
         "queue": counts,
     }
+    if not is_healthy:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 
 @router.get("/ready")

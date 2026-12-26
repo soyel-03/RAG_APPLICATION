@@ -1,7 +1,7 @@
 import json
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
@@ -25,8 +25,8 @@ def create_chat(
 
 @router.get("", response_model=List[ChatOut])
 def list_chats(
-    limit: int = 100,
-    offset: int = 0,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     current_user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

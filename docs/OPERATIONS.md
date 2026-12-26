@@ -1,19 +1,38 @@
 # DocuMind AI — Operations, Backup & Disaster Recovery
 
-## 1. Persistent Data Locations
+## 1. Persistent Data Locations & Services
 
 | Component | Production Path / Service | Purpose |
 |---|---|---|
-| Relational DB | Managed PostgreSQL (`DATABASE_URL`) or `/app/storage/documind.db` | Users, workspaces, documents, chats, messages, ingestion jobs, schema migrations |
+| Relational DB | Managed PostgreSQL (`DATABASE_URL`) or `/app/storage/documind.db` | Users, workspaces, documents, chats, messages, ingestion jobs, worker heartbeats, schema migrations |
+| Shared Rate-Limit Store | Managed Redis (`REDIS_URL`) | Atomic distributed rate limiting across multiple API instances |
 | Vector Store | `/app/storage/chroma` (`CHROMA_PERSIST_DIRECTORY`) | Chunk embeddings and workspace-filtered metadata |
 | Uploaded Files | `/app/storage/uploads` (`UPLOAD_DIRECTORY`) | Original PDF, DOCX, TXT, MD, and image files |
-| Lexical Index | `/app/storage/bm25` (`BM25_DIRECTORY`) | Persisted per-workspace BM25 chunk snapshots |
+| Lexical Index | `/app/storage/bm25` (`BM25_DIRECTORY`) | Cross-process locked per-workspace BM25 chunk snapshots |
 
 > **Important:** Backups must be stored off-host (e.g., S3, GCS, Render Postgres automated snapshots, or encrypted external storage)—never solely on the same container filesystem.
 
 ---
 
-## 2. Backup Procedures
+## 2. Redis & Distributed Rate Limiting
+
+- Set `REDIS_URL=redis://...` (or `rediss://...` for TLS) to enable atomic Lua-script (`INCR` + `EXPIRE`) rate limiting across multiple API instances.
+- Configure `TRUSTED_PROXIES` (comma-separated IPs/CIDRs or `*` behind a known reverse proxy) so `X-Forwarded-For` is only honored from trusted proxies.
+- `AUTH_RATE_LIMIT_PER_MINUTE` (default `20`) protects `/api/auth/login` and `/api/auth/register` separately from `RATE_LIMIT_REQUESTS_PER_MINUTE` (default `60`).
+- Set `RATE_LIMIT_FAIL_CLOSED_AUTH=true` if auth endpoints must return `503` when Redis is unreachable; otherwise, or when `REDIS_URL` is unset (local dev), the app falls back to a bounded single-instance in-memory sliding window (not distributed across replicas).
+
+---
+
+## 3. Worker Heartbeat, Health & Cross-Process Concurrency
+
+- **Worker Liveness (`GET /health/worker`)**: Workers register and renew heartbeats in `worker_heartbeats` every `WORKER_HEARTBEAT_INTERVAL_SECONDS` (default `15s`). Any worker not seen within `WORKER_STALE_THRESHOLD_SECONDS` (default `60s`) is classified as stale; `/health/worker` returns `503` if zero active workers are alive or the DB is unreachable.
+- **External Worker Mode**: Set `WORKER_MODE=external` on the Render Web Service and run `python worker.py` on a Render Background Worker sharing the same `DATABASE_URL` and `/app/storage` disk. *(Note: Render services do **not** share local disks across separate services unless using a shared network/external store; for single-instance Render deployments with `/app/storage`, keep `WORKER_MODE=embedded`.)*
+- **Lease Ownership & Recovery**: Jobs are claimed with an atomic conditional `UPDATE` (`claim_job`) and renewed by a background lease heartbeat (`INGESTION_HEARTBEAT_SECONDS`). A worker that loses its lease cannot overwrite completion status (`complete_job_if_owned`).
+- **BM25 Cross-Process Safety**: `WorkspaceBM25Cache` serializes snapshot read-modify-write operations with OS file locks (`fcntl.flock` / `msvcrt.locking`) and atomic `os.replace()`.
+
+---
+
+## 4. Backup & Verified Restoration Procedure
 
 ### PostgreSQL (Recommended for Production)
 ```bash
@@ -21,30 +40,18 @@ pg_dump "$DATABASE_URL" -Fc -f "documind_pg_$(date +%Y%m%d_%H%M%S).dump"
 ```
 
 ### SQLite (Single-Instance Disk Mode)
-Use SQLite's online backup API (safe with WAL mode):
 ```bash
 python -c "import sqlite3; src=sqlite3.connect('/app/storage/documind.db'); dst=sqlite3.connect('/tmp/documind_backup.db'); src.backup(dst); dst.close(); src.close()"
 ```
 
-### Uploaded Files & ChromaDB Vectors
-Archive `/app/storage/uploads` and `/app/storage/chroma` from the persistent disk to off-host object storage on a daily schedule.
+### Restoration & Verification Steps
+1. Restore PostgreSQL (`pg_restore`) or SQLite backup file, and restore `/app/storage/uploads`.
+2. Delete stale `/app/storage/bm25/*.json` if needed—BM25 snapshots reconstruct automatically from ChromaDB on first query.
+3. If ChromaDB was lost, trigger `POST /api/documents/{document_id}/reprocess` for stored documents.
+4. Verify `GET /ready` (`database: true`, `chromadb: true`, `jwt_configured: true`) and `GET /health/worker` (`status: "ok"`, `active_workers >= 1`).
 
 ---
 
-## 3. Disaster Recovery & Index Reconstruction
-
-1. **Restore Relational DB**: Restore the PostgreSQL dump (`pg_restore`) or SQLite backup file.
-2. **Restore Uploaded Files**: Restore `/app/storage/uploads`.
-3. **Rebuild Vector & BM25 Indexes (if ChromaDB/BM25 disk is lost)**:
-   - BM25 snapshots (`/app/storage/bm25/*.json`) automatically reconstruct from ChromaDB on the next query if deleted.
-   - If ChromaDB is lost while `uploads/` and the relational DB are intact, trigger `POST /api/documents/{document_id}/reprocess` for each document to re-chunk, re-embed, and repopulate ChromaDB + BM25.
-4. **Verify Restoration**:
-   - Check `GET /ready` (`database: true`, `chromadb: true`, `jwt_configured: true`).
-   - Check `GET /health/worker` for queue health.
-   - Verify an existing test user can log in and query an existing document.
-
----
-
-## 4. Migration Rollback Considerations
-- Schema migrations are tracked in `schema_migrations` (`app/database/migrations.py`) and are strictly additive (`ALTER TABLE ... ADD COLUMN` / `CREATE TABLE IF NOT EXISTS`).
-- Always take a DB snapshot before deploying schema changes. Rolling back application code without dropping additive columns preserves existing user accounts and data safely.
+## 5. Troubleshooting & Known Limitations
+- **Render Free Tier**: Without a paid Persistent Disk at `/app/storage` and managed PostgreSQL + Redis, local SQLite/uploads/ChromaDB/BM25 files reset on container sleep/redeploy.
+- **Multi-Service Render Split**: Separate Render Web + Background Worker services cannot share a Render Persistent Disk; use `WORKER_MODE=embedded` on a single Render instance with `/app/storage`, or move file storage to S3/GCS and vectors to a hosted vector DB before splitting into multiple instances.

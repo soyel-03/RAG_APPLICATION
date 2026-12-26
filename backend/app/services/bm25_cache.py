@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -19,6 +20,52 @@ def tokenize(text: str) -> List[str]:
     return re.findall(r"[a-zA-Z0-9]+", text.lower())
 
 
+@contextmanager
+def _cross_process_lock(lock_path: Path, timeout_seconds: float = 10.0):
+    """
+    Portable cross-process file lock (uses fcntl.flock on POSIX/Linux and
+    msvcrt.locking on Windows) to serialize snapshot read-modify-write across workers.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    acquired = False
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except (BlockingIOError, OSError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring BM25 lock {lock_path}")
+                time.sleep(0.01)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 @dataclass
 class _WorkspaceLexicalEntry:
     chunks: List[Dict[str, Any]]
@@ -28,11 +75,9 @@ class _WorkspaceLexicalEntry:
 
 class WorkspaceBM25Cache:
     """
-    Thread-safe, workspace-isolated lexical BM25 cache with disk persistence.
-    - Avoids rebuilding BM25 on every query.
-    - Persists workspace chunk snapshots to <storage>/bm25/<workspace_id>.json
-      for fast restart recovery and multi-instance consistency.
-    - Supports incremental document upsert/delete without full-workspace Chroma scans.
+    Thread-safe AND cross-process-safe, workspace-isolated lexical BM25 cache.
+    Uses an OS file lock around snapshot read-modify-write + atomic os.replace()
+    so separate worker processes never lose incremental updates.
     """
 
     def __init__(self, max_workspaces: int = 64):
@@ -43,6 +88,10 @@ class WorkspaceBM25Cache:
     def _snapshot_path(self, workspace_id: str) -> Path:
         safe_ws = re.sub(r"[^a-zA-Z0-9._-]", "_", workspace_id)
         return Path(get_settings().resolved_bm25_dir) / f"{safe_ws}.json"
+
+    def _lock_path(self, workspace_id: str) -> Path:
+        safe_ws = re.sub(r"[^a-zA-Z0-9._-]", "_", workspace_id)
+        return Path(get_settings().resolved_bm25_dir) / f"{safe_ws}.lock"
 
     def _build_bm25(self, chunks: List[Dict[str, Any]]) -> Optional[BM25Okapi]:
         if not chunks:
@@ -85,13 +134,13 @@ class WorkspaceBM25Cache:
             if entry is not None and (disk_mtime == 0.0 or entry.version >= disk_mtime):
                 return entry.chunks, entry.bm25
 
-        # Try fast disk snapshot recovery before querying ChromaDB
-        snap = self._load_snapshot(workspace_id)
-        if snap is not None:
-            chunks, version = snap
-        else:
-            chunks = loader_fn()
-            version = self._persist_snapshot(workspace_id, chunks)
+        with _cross_process_lock(self._lock_path(workspace_id)):
+            snap = self._load_snapshot(workspace_id)
+            if snap is not None:
+                chunks, version = snap
+            else:
+                chunks = loader_fn()
+                version = self._persist_snapshot(workspace_id, chunks)
 
         bm25 = self._build_bm25(chunks)
         with self._lock:
@@ -111,22 +160,17 @@ class WorkspaceBM25Cache:
         document_id: str,
         new_chunks: List[Dict[str, Any]],
     ) -> None:
-        """Incrementally replace a document's chunks in memory and on disk."""
-        with self._lock:
-            entry = self._entries.get(workspace_id)
-            base_chunks: Optional[List[Dict[str, Any]]] = entry.chunks if entry else None
-
-        if base_chunks is None:
+        """Cross-process-safe incremental replacement of a document's chunks."""
+        with _cross_process_lock(self._lock_path(workspace_id)):
             snap = self._load_snapshot(workspace_id)
             base_chunks = snap[0] if snap is not None else []
+            remaining = [
+                c for c in base_chunks if c.get("metadata", {}).get("document_id") != document_id
+            ]
+            updated = remaining + new_chunks
+            version = self._persist_snapshot(workspace_id, updated)
 
-        remaining = [
-            c for c in base_chunks if c.get("metadata", {}).get("document_id") != document_id
-        ]
-        updated = remaining + new_chunks
-        version = self._persist_snapshot(workspace_id, updated)
         bm25 = self._build_bm25(updated)
-
         with self._lock:
             self._entries[workspace_id] = _WorkspaceLexicalEntry(
                 chunks=updated,
@@ -135,23 +179,20 @@ class WorkspaceBM25Cache:
             )
 
     def remove_document(self, workspace_id: str, document_id: str) -> None:
-        """Incrementally remove a deleted/reprocessed document from memory and disk."""
-        with self._lock:
-            entry = self._entries.get(workspace_id)
-            base_chunks: Optional[List[Dict[str, Any]]] = entry.chunks if entry else None
-
-        if base_chunks is None:
+        """Cross-process-safe incremental removal of a document's chunks."""
+        with _cross_process_lock(self._lock_path(workspace_id)):
             snap = self._load_snapshot(workspace_id)
             if snap is None:
+                with self._lock:
+                    self._entries.pop(workspace_id, None)
                 return
             base_chunks = snap[0]
+            updated = [
+                c for c in base_chunks if c.get("metadata", {}).get("document_id") != document_id
+            ]
+            version = self._persist_snapshot(workspace_id, updated)
 
-        updated = [
-            c for c in base_chunks if c.get("metadata", {}).get("document_id") != document_id
-        ]
-        version = self._persist_snapshot(workspace_id, updated)
         bm25 = self._build_bm25(updated)
-
         with self._lock:
             self._entries[workspace_id] = _WorkspaceLexicalEntry(
                 chunks=updated,
@@ -162,9 +203,10 @@ class WorkspaceBM25Cache:
     def invalidate_workspace(self, workspace_id: str) -> None:
         with self._lock:
             self._entries.pop(workspace_id, None)
-        path = self._snapshot_path(workspace_id)
-        if path.exists():
-            path.unlink(missing_ok=True)
+        with _cross_process_lock(self._lock_path(workspace_id)):
+            path = self._snapshot_path(workspace_id)
+            if path.exists():
+                path.unlink(missing_ok=True)
 
 
 bm25_cache = WorkspaceBM25Cache()

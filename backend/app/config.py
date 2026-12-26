@@ -96,9 +96,17 @@ class Settings(BaseSettings):
     RETRIEVAL_HYBRID_ALPHA: float = 0.70
     RETRIEVAL_ENABLE_RERANKING: bool = True
 
-    # Security & CORS
+    # Worker Heartbeat Health
+    WORKER_HEARTBEAT_INTERVAL_SECONDS: int = 15
+    WORKER_STALE_THRESHOLD_SECONDS: int = 60
+
+    # Security, Redis & CORS
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    REDIS_URL: str = ""
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 60
+    AUTH_RATE_LIMIT_PER_MINUTE: int = 20
+    RATE_LIMIT_FAIL_CLOSED_AUTH: bool = False
+    TRUSTED_PROXIES: str = ""
 
     # OCR
     TESSERACT_CMD: str = ""
@@ -139,6 +147,10 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> List[str]:
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def trusted_proxies_set(self) -> set[str]:
+        return {p.strip() for p in self.TRUSTED_PROXIES.split(",") if p.strip()}
 
     @property
     def max_upload_size_bytes(self) -> int:

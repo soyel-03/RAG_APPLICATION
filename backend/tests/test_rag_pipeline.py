@@ -387,7 +387,6 @@ def test_bm25_cache_avoids_rebuild_and_updates_incrementally(tmp_path: Path, mon
 
 
 def test_worker_lease_renewal():
-    from datetime import datetime, timezone
     from app.database.connection import SessionLocal, init_db
     from app.database.models import Document, IngestionJob, User, Workspace
     from app.services.job_queue import DurableIngestionQueue
@@ -495,7 +494,244 @@ def test_observability_request_id_and_worker_health():
         assert "X-Request-ID" in r.headers
         body = r.json()
         assert body["status"] == "ok"
+        assert body["active_workers"] >= 1
         assert "queue" in body
+
+
+def test_request_id_validation_and_injection_prevention():
+    from app.middleware.observability import resolve_safe_request_id
+
+    # Valid ID preserved
+    assert resolve_safe_request_id("req-abc_123") == "req-abc_123"
+    # Malformed / newline / log-injection / oversized replaced with UUID
+    for bad in [
+        "bad\nFAKE_LOG_ENTRY",
+        "bad\r\nid=admin",
+        "has spaces",
+        "a" * 65,
+        "<script>alert(1)</script>",
+    ]:
+        safe = resolve_safe_request_id(bad)
+        assert safe != bad
+        assert "\n" not in safe and "\r" not in safe
+        assert len(safe) == 36
+
+
+def test_shared_rate_limiter_redis_proxy_and_fail_closed():
+    from starlette.requests import Request
+    from app.middleware.rate_limit import SharedRateLimiter, extract_client_ip
+
+    # Fake shared Redis store shared across two limiter instances
+    class FakeRedis:
+        def __init__(self):
+            self.counts = {}
+
+        def eval(self, script, numkeys, key, ttl):
+            self.counts[key] = self.counts.get(key, 0) + 1
+            return self.counts[key]
+
+    shared_redis = FakeRedis()
+    limiter_1 = SharedRateLimiter(redis_client=shared_redis)
+    limiter_2 = SharedRateLimiter(redis_client=shared_redis)
+
+    assert limiter_1.check_limit("rl:k1", limit=2, window_seconds=60)[0] is True
+    assert limiter_2.check_limit("rl:k1", limit=2, window_seconds=60)[0] is True
+    # Third request from instance 1 hits shared limit
+    assert limiter_1.check_limit("rl:k1", limit=2, window_seconds=60)[0] is False
+
+    # Redis unavailable with fail_closed=True returns (False, True)
+    class BrokenRedis:
+        def eval(self, *args):
+            raise ConnectionError("Redis down")
+
+    broken = SharedRateLimiter(redis_client=BrokenRedis())
+    allowed, unavailable = broken.check_limit("rl:auth", limit=5, fail_closed=True)
+    assert allowed is False and unavailable is True
+
+    # Trusted vs untrusted proxy X-Forwarded-For
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [(b"x-forwarded-for", b"203.0.113.9, 10.0.0.1")],
+        "client": ("10.0.0.5", 12345),
+    }
+    req = Request(scope)
+    assert extract_client_ip(req, set()) == "10.0.0.5"
+    assert extract_client_ip(req, {"10.0.0.0/8"}) == "203.0.113.9"
+
+
+def test_worker_heartbeat_stale_detection_and_external_mode(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.config import get_settings
+    from app.database.connection import SessionLocal, init_db
+    from app.database.models import WorkerHeartbeat
+
+    init_db()
+    db = SessionLocal()
+    try:
+        db.query(WorkerHeartbeat).delete()
+        stale_time = datetime.now(timezone.utc) - timedelta(seconds=300)
+        db.add(
+            WorkerHeartbeat(
+                worker_id="stale-w1",
+                mode="external",
+                status="active",
+                concurrency=2,
+                last_seen_at=stale_time,
+                started_at=stale_time,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setenv("WORKER_MODE", "external")
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        # No active non-stale workers -> 503 degraded
+        r = client.get("/health/worker")
+        assert r.status_code == 503
+        assert r.json()["active_workers"] == 0
+        assert r.json()["stale_workers"] >= 1
+
+    monkeypatch.setenv("WORKER_MODE", "embedded")
+    get_settings.cache_clear()
+
+
+def _mp_bm25_worker(bm25_dir: str, ws_id: str, doc_idx: int) -> None:
+    import os
+    from app.config import get_settings
+    from app.services.bm25_cache import WorkspaceBM25Cache
+
+    os.environ["BM25_DIRECTORY"] = bm25_dir
+    get_settings.cache_clear()
+    cache = WorkspaceBM25Cache()
+    cache.upsert_document_chunks(
+        ws_id,
+        f"mp-doc-{doc_idx}",
+        [
+            {
+                "chunk_id": f"mp-doc-{doc_idx}_c0",
+                "text": f"Cross-process document {doc_idx} payload",
+                "metadata": {"document_id": f"mp-doc-{doc_idx}"},
+            }
+        ],
+    )
+
+
+def test_bm25_cross_process_concurrency(tmp_path: Path, monkeypatch):
+    import multiprocessing
+    from app.config import get_settings
+    from app.services.bm25_cache import WorkspaceBM25Cache
+
+    bm25_dir = str(tmp_path / "mp_bm25")
+    monkeypatch.setenv("BM25_DIRECTORY", bm25_dir)
+    get_settings.cache_clear()
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_mp_bm25_worker, args=(bm25_dir, "ws-mp", i)) for i in range(4)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=20)
+        assert p.exitcode == 0
+
+    cache = WorkspaceBM25Cache()
+    chunks, bm25 = cache.get_or_build("ws-mp", lambda: [])
+    doc_ids = {c["metadata"]["document_id"] for c in chunks}
+    assert doc_ids == {"mp-doc-0", "mp-doc-1", "mp-doc-2", "mp-doc-3"}
+    assert bm25 is not None
+
+
+def test_ingestion_upload_compensating_cleanup_and_lease_loss(tmp_path: Path, monkeypatch):
+    from app.database.connection import SessionLocal, init_db
+    from app.database.models import Document, IngestionJob, User, Workspace
+    from app.services.job_queue import DurableIngestionQueue
+
+    monkeypatch.setenv("UPLOAD_DIRECTORY", str(tmp_path / "uploads_fail"))
+    from app.config import get_settings
+    get_settings.cache_clear()
+
+    with TestClient(app) as client:
+        _, headers = _register_user(client, "failupload")
+        with patch("app.api.documents.ingestion_queue.enqueue", side_effect=RuntimeError("Queue down")):
+            res = client.post(
+                "/api/documents/upload",
+                files={"files": ("orphan.txt", b"Should be cleaned up", "text/plain")},
+                headers=headers,
+            )
+            assert res.status_code == 500
+        # Ensure no orphaned file remains on disk
+        leftover = list((tmp_path / "uploads_fail").rglob("*orphan.txt"))
+        assert leftover == []
+
+    # Lease loss prevents stale worker from marking job completed
+    init_db()
+    q = DurableIngestionQueue()
+    db = SessionLocal()
+    try:
+        uid = uuid.uuid4().hex[:8]
+        u = User(email=f"lease2_{uid}@example.com", full_name="L2", hashed_password="x")
+        db.add(u)
+        db.flush()
+        ws = Workspace(owner_id=u.id, name="L2 WS")
+        db.add(ws)
+        db.flush()
+        doc = Document(
+            workspace_id=ws.id,
+            original_filename="l2.txt",
+            file_type="txt",
+            file_size=5,
+            content_hash=uid,
+            processing_status="uploaded",
+            storage_path="/tmp/l2.txt",
+        )
+        db.add(doc)
+        db.flush()
+        db.add(IngestionJob(document_id=doc.id, workspace_id=ws.id, status="queued"))
+        db.commit()
+
+        assert q.claim_job(db, doc.id, worker_id="worker-old") is True
+        # Another worker steals expired lease
+        job_row = db.query(IngestionJob).filter(IngestionJob.document_id == doc.id).first()
+        job_row.worker_id = "worker-new"
+        db.commit()
+
+        assert q.complete_job_if_owned(db, doc.id, worker_id="worker-old") is False
+        assert q.complete_job_if_owned(db, doc.id, worker_id="worker-new") is True
+    finally:
+        db.close()
+
+
+def test_pagination_boundaries_and_sqlite_backup_restore(tmp_path: Path):
+    import sqlite3
+
+    with TestClient(app) as client:
+        _, headers = _register_user(client, "pageuser")
+        assert client.get("/api/documents?limit=0", headers=headers).status_code == 422
+        assert client.get("/api/documents?limit=201", headers=headers).status_code == 422
+        assert client.get("/api/documents?offset=-1", headers=headers).status_code == 422
+        assert client.get("/api/chats?limit=0", headers=headers).status_code == 422
+        assert client.get("/api/chats?offset=-5", headers=headers).status_code == 422
+
+    # SQLite online backup & restore verification
+    src_path = tmp_path / "src.db"
+    bak_path = tmp_path / "bak.db"
+    conn = sqlite3.connect(src_path)
+    conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT)")
+    conn.execute("INSERT INTO users VALUES ('u1', 'backup@example.com')")
+    conn.commit()
+
+    bak = sqlite3.connect(bak_path)
+    conn.backup(bak)
+    bak.close()
+    conn.close()
+
+    restored = sqlite3.connect(bak_path)
+    row = restored.execute("SELECT email FROM users WHERE id='u1'").fetchone()
+    restored.close()
+    assert row == ("backup@example.com",)
 
 
 def test_embedding_service_fails_fast_without_api_key(monkeypatch):

@@ -17,6 +17,10 @@ MIGRATIONS = [
         "003_ingestion_job_leases",
         "Add worker_id and lease_expires_at columns to ingestion_jobs",
     ),
+    (
+        "004_worker_heartbeats_table",
+        "Ensure worker_heartbeats table exists for genuine worker liveness monitoring",
+    ),
 ]
 
 
@@ -78,3 +82,13 @@ def run_migrations(engine: Engine) -> None:
                 {"v": "003_ingestion_job_leases", "d": MIGRATIONS[2][1]},
             )
             logger.info("Applied migration 003_ingestion_job_leases")
+
+        if "004_worker_heartbeats_table" not in applied:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_migrations (version, description) "
+                    "VALUES (:v, :d)"
+                ),
+                {"v": "004_worker_heartbeats_table", "d": MIGRATIONS[3][1]},
+            )
+            logger.info("Applied migration 004_worker_heartbeats_table")

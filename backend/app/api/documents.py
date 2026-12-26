@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import List
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -56,19 +56,27 @@ async def upload_documents(
             raise HTTPException(status_code=400, detail="Invalid file path.")
 
         dest_path.write_bytes(raw_bytes)
+        try:
+            doc = repo.create(
+                id=doc_id,
+                workspace_id=workspace_id,
+                original_filename=safe_name,
+                file_type=file_type,
+                file_size=len(raw_bytes),
+                content_hash=content_hash,
+                processing_status="uploaded",
+                storage_path=str(dest_path),
+            )
+            ingestion_queue.enqueue(doc.id, workspace_id)
+        except Exception as exc:
+            # Compensating cleanup: avoid orphaned file on disk if DB/queue persistence fails
+            dest_path.unlink(missing_ok=True)
+            logger.error("Failed to persist upload/job for %s: %s", safe_name, exc)
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to queue uploaded document. Please try again.",
+            ) from exc
 
-        doc = repo.create(
-            id=doc_id,
-            workspace_id=workspace_id,
-            original_filename=safe_name,
-            file_type=file_type,
-            file_size=len(raw_bytes),
-            content_hash=content_hash,
-            processing_status="uploaded",
-            storage_path=str(dest_path),
-        )
-
-        ingestion_queue.enqueue(doc.id, workspace_id)
         results.append(DocumentOut.model_validate(doc))
 
     return DocumentUploadResponse(
@@ -79,8 +87,8 @@ async def upload_documents(
 
 @router.get("", response_model=List[DocumentOut])
 def list_documents(
-    limit: int = 100,
-    offset: int = 0,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     current_user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
