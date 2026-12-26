@@ -289,6 +289,99 @@ def test_full_registration_login_persistence_and_jwt_validation():
         pass
 
 
+def test_atomic_job_claiming_and_expired_lease_recovery():
+    from datetime import datetime, timedelta, timezone
+    from app.database.connection import SessionLocal, init_db
+    from app.database.models import Document, IngestionJob, User, Workspace
+    from app.services.job_queue import DurableIngestionQueue
+
+    init_db()
+    q = DurableIngestionQueue()
+    db = SessionLocal()
+    try:
+        uid = uuid.uuid4().hex[:8]
+        user = User(email=f"worker_{uid}@example.com", full_name="Worker Test", hashed_password="x")
+        db.add(user)
+        db.flush()
+        ws = Workspace(owner_id=user.id, name="Worker WS")
+        db.add(ws)
+        db.flush()
+        doc = Document(
+            workspace_id=ws.id,
+            original_filename="lease.txt",
+            file_type="txt",
+            file_size=10,
+            content_hash=uid,
+            processing_status="uploaded",
+            storage_path="/tmp/lease.txt",
+        )
+        db.add(doc)
+        db.flush()
+        job = IngestionJob(
+            document_id=doc.id,
+            workspace_id=ws.id,
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        # First worker claims atomically
+        assert q.claim_job(db, doc.id, worker_id="worker-1") is True
+        # Second worker cannot claim the same active job
+        assert q.claim_job(db, doc.id, worker_id="worker-2") is False
+
+        # Simulate crashed worker with expired lease
+        job_row = db.query(IngestionJob).filter(IngestionJob.document_id == doc.id).first()
+        job_row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        db.commit()
+
+        # Recovery worker can now reclaim the abandoned job
+        assert q.claim_job(db, doc.id, worker_id="worker-3") is True
+    finally:
+        db.close()
+
+
+def test_bm25_cache_avoids_rebuild_and_updates_incrementally():
+    from app.services.bm25_cache import WorkspaceBM25Cache
+
+    cache = WorkspaceBM25Cache()
+    calls = 0
+
+    def loader():
+        nonlocal calls
+        calls += 1
+        return [
+            {
+                "chunk_id": "d1_c0",
+                "text": "Alpha protocol configuration details",
+                "metadata": {"document_id": "d1"},
+            }
+        ]
+
+    chunks1, bm25_1 = cache.get_or_build("ws-cache-1", loader)
+    chunks2, bm25_2 = cache.get_or_build("ws-cache-1", loader)
+    assert calls == 1  # Loader called only once; index reused on subsequent queries
+    assert bm25_1 is bm25_2
+    assert len(chunks1) == len(chunks2) == 1
+
+    # Incremental document add
+    cache.upsert_document_chunks(
+        "ws-cache-1",
+        "d2",
+        [{"chunk_id": "d2_c0", "text": "Beta protocol summary", "metadata": {"document_id": "d2"}}],
+    )
+    chunks3, _ = cache.get_or_build("ws-cache-1", loader)
+    assert len(chunks3) == 2
+
+    # Incremental document delete
+    cache.remove_document("ws-cache-1", "d1")
+    chunks4, _ = cache.get_or_build("ws-cache-1", loader)
+    assert len(chunks4) == 1
+    assert chunks4[0]["chunk_id"] == "d2_c0"
+
+
 def test_embedding_service_fails_fast_without_api_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     from app.config import get_settings

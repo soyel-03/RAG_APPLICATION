@@ -1,12 +1,18 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+import os
 import threading
 import time
 from typing import Optional
+import uuid
+
+from sqlalchemy import and_, or_, update
 
 from app.config import get_settings
 from app.database.connection import SessionLocal
 from app.database.models import Document, IngestionJob, utc_now
 from app.database.repository import DocumentRepository
+from app.services.bm25_cache import bm25_cache
 from app.services.chunking_service import chunk_pages
 from app.services.document_processor import extract_document_pages
 from app.services.embedding_service import EmbeddingService
@@ -30,8 +36,8 @@ def _sanitize_error(exc: Exception) -> str:
 
 class DurableIngestionQueue:
     """
-    Persistent DB-backed ingestion queue with bounded worker concurrency,
-    automatic retry handling, and startup recovery for interrupted jobs.
+    Persistent DB-backed ingestion queue with atomic job claiming, lease expiration
+    recovery, bounded worker concurrency, and automatic retry handling.
     """
 
     def __init__(self):
@@ -39,6 +45,7 @@ class DurableIngestionQueue:
         self._lock = threading.Lock()
         self._active_docs: set[str] = set()
         self._shutting_down = False
+        self._worker_instance_id = f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
     def start(self) -> None:
         settings = get_settings()
@@ -59,6 +66,43 @@ class DurableIngestionQueue:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=False)
 
+    def claim_job(self, db, document_id: str, worker_id: Optional[str] = None) -> bool:
+        """
+        Atomically claim a queued or lease-expired job so two workers can never
+        process the same document simultaneously.
+        """
+        settings = get_settings()
+        now = utc_now()
+        lease_until = now + timedelta(seconds=settings.INGESTION_LEASE_SECONDS)
+        wid = worker_id or f"{self._worker_instance_id}-{threading.get_ident()}"
+
+        stmt = (
+            update(IngestionJob)
+            .where(
+                IngestionJob.document_id == document_id,
+                or_(
+                    IngestionJob.status == "queued",
+                    and_(
+                        IngestionJob.status == "processing",
+                        or_(
+                            IngestionJob.lease_expires_at.is_(None),
+                            IngestionJob.lease_expires_at < now,
+                        ),
+                    ),
+                ),
+            )
+            .values(
+                status="processing",
+                worker_id=wid,
+                lease_expires_at=lease_until,
+                attempts=IngestionJob.attempts + 1,
+                updated_at=now,
+            )
+        )
+        result = db.execute(stmt)
+        db.commit()
+        return result.rowcount == 1
+
     def enqueue(self, document_id: str, workspace_id: str) -> None:
         """Persist a job in ingestion_jobs and submit it to the bounded worker pool."""
         settings = get_settings()
@@ -69,6 +113,8 @@ class DurableIngestionQueue:
                 if job.status in {"queued", "processing"} and document_id in self._active_docs:
                     return
                 job.status = "queued"
+                job.worker_id = None
+                job.lease_expires_at = None
                 job.attempts = 0
                 job.max_attempts = settings.INGESTION_MAX_RETRIES
                 job.last_error = None
@@ -89,12 +135,24 @@ class DurableIngestionQueue:
         self._submit(document_id)
 
     def recover_pending_jobs(self) -> None:
-        """Re-enqueue any jobs that were queued or interrupted during a server restart."""
+        """Re-enqueue any queued jobs or abandoned processing jobs with expired leases."""
+        now = utc_now()
         db = SessionLocal()
         try:
             pending = (
                 db.query(IngestionJob)
-                .filter(IngestionJob.status.in_(["queued", "processing"]))
+                .filter(
+                    or_(
+                        IngestionJob.status == "queued",
+                        and_(
+                            IngestionJob.status == "processing",
+                            or_(
+                                IngestionJob.lease_expires_at.is_(None),
+                                IngestionJob.lease_expires_at < now,
+                            ),
+                        ),
+                    )
+                )
                 .order_by(IngestionJob.created_at.asc())
                 .all()
             )
@@ -103,7 +161,7 @@ class DurableIngestionQueue:
             db.close()
 
         if doc_ids:
-            logger.info("Recovering %d pending ingestion job(s) after startup.", len(doc_ids))
+            logger.info("Recovering %d pending/expired ingestion job(s).", len(doc_ids))
             for doc_id in doc_ids:
                 self._submit(doc_id)
 
@@ -129,15 +187,12 @@ class DurableIngestionQueue:
                 db = SessionLocal()
                 page_count: Optional[int] = None
                 try:
-                    job = db.query(IngestionJob).filter(IngestionJob.document_id == document_id).first()
-                    doc = db.query(Document).filter(Document.id == document_id).first()
-                    if not job or not doc:
+                    if not self.claim_job(db, document_id):
                         return
 
-                    job.status = "processing"
-                    job.attempts += 1
-                    job.updated_at = utc_now()
-                    db.commit()
+                    doc = db.query(Document).filter(Document.id == document_id).first()
+                    if not doc:
+                        return
 
                     repo = DocumentRepository(db)
                     repo.update_status(doc.id, "processing")
@@ -163,6 +218,26 @@ class DurableIngestionQueue:
                     vector_store.delete_by_document(doc.id, doc.workspace_id)
                     vector_store.upsert_chunks(chunks, embeddings, doc.workspace_id)
 
+                    # Incrementally update the cached BM25 lexical index for this workspace
+                    bm25_cache.upsert_document_chunks(
+                        doc.workspace_id,
+                        doc.id,
+                        [
+                            {
+                                "chunk_id": c.chunk_id,
+                                "text": c.text,
+                                "metadata": {
+                                    "document_id": c.document_id,
+                                    "workspace_id": doc.workspace_id,
+                                    "filename": c.filename,
+                                    "chunk_index": c.chunk_index,
+                                    **({"page_number": c.page_number} if c.page_number is not None else {}),
+                                },
+                            }
+                            for c in chunks
+                        ],
+                    )
+
                     repo.update_status(
                         doc.id,
                         status="completed",
@@ -170,10 +245,13 @@ class DurableIngestionQueue:
                         page_count=page_count,
                         error_message=None,
                     )
-                    job.status = "completed"
-                    job.last_error = None
-                    job.updated_at = utc_now()
-                    db.commit()
+                    job = db.query(IngestionJob).filter(IngestionJob.document_id == document_id).first()
+                    if job:
+                        job.status = "completed"
+                        job.lease_expires_at = None
+                        job.last_error = None
+                        job.updated_at = utc_now()
+                        db.commit()
                     return
 
                 except Exception as exc:
@@ -190,6 +268,8 @@ class DurableIngestionQueue:
                     if can_retry and job is not None:
                         attempt_num = job.attempts
                         job.status = "queued"
+                        job.worker_id = None
+                        job.lease_expires_at = None
                         job.last_error = safe_msg
                         job.updated_at = utc_now()
                         db.commit()
@@ -199,6 +279,7 @@ class DurableIngestionQueue:
 
                     if job is not None:
                         job.status = "failed"
+                        job.lease_expires_at = None
                         job.last_error = safe_msg
                         job.updated_at = utc_now()
                     DocumentRepository(db).update_status(

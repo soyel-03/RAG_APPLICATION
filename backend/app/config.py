@@ -82,6 +82,8 @@ class Settings(BaseSettings):
     INGESTION_WORKERS: int = 2
     INGESTION_MAX_RETRIES: int = 3
     INGESTION_JOB_TIMEOUT_SECONDS: int = 300
+    INGESTION_LEASE_SECONDS: int = 300
+    GEMINI_MAX_CONCURRENT_REQUESTS: int = 5
 
     # Chunking & Retrieval
     CHUNK_SIZE: int = 1000

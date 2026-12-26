@@ -1,19 +1,17 @@
 import re
 from typing import Any, Dict, List, Optional
 
-from rank_bm25 import BM25Okapi
-
 from app.config import get_settings
+from app.services.bm25_cache import bm25_cache, tokenize
 from app.services.embedding_service import EmbeddingService
 from app.services.vector_store import VectorStoreService
 
 
-def _tokenize(text: str) -> List[str]:
-    return re.findall(r"[a-zA-Z0-9]+", text.lower())
-
-
 class RetrievalService:
-    """Hybrid retrieval combining ChromaDB semantic search, BM25 keyword search, and reranking."""
+    """
+    Hybrid retrieval combining ChromaDB semantic search, a cached/incremental
+    workspace-isolated BM25 index, and relevance reranking.
+    """
 
     def __init__(self, embedding_service: EmbeddingService, vector_store: VectorStoreService):
         self.settings = get_settings()
@@ -56,63 +54,66 @@ class RetrievalService:
                 "bm25_score": 0.0,
             }
 
-        # 2. BM25 keyword search across authorized workspace chunks
-        query_tokens = _tokenize(query)
-        workspace_chunks: List[Dict[str, Any]] = []
+        # 2. Cached BM25 lexical search (no per-query index rebuild)
+        query_tokens = tokenize(query)
         if query_tokens and hasattr(self.vector_store, "get_workspace_chunks"):
-            workspace_chunks = self.vector_store.get_workspace_chunks(
-                workspace_id=workspace_id,
-                document_ids=document_ids,
-                limit=500,
+            workspace_chunks, bm25 = bm25_cache.get_or_build(
+                workspace_id,
+                lambda: self.vector_store.get_workspace_chunks(
+                    workspace_id=workspace_id,
+                    limit=1000,
+                ),
             )
 
-        if workspace_chunks and query_tokens:
-            tokenized_corpus = [_tokenize(c["text"]) for c in workspace_chunks]
-            bm25 = BM25Okapi(tokenized_corpus)
-            raw_scores = bm25.get_scores(query_tokens)
-            max_bm25 = max(raw_scores) if len(raw_scores) > 0 else 0.0
+            if workspace_chunks and bm25 is not None:
+                allowed_docs = set(document_ids) if document_ids else None
+                raw_scores = bm25.get_scores(query_tokens)
+                max_bm25 = max(raw_scores) if len(raw_scores) > 0 else 0.0
 
-            if max_bm25 > 0:
-                scored_pairs = sorted(
-                    zip(workspace_chunks, raw_scores),
-                    key=lambda pair: pair[1],
-                    reverse=True,
-                )[: k * 3]
+                if max_bm25 > 0:
+                    scored_pairs = []
+                    for chunk, score in zip(workspace_chunks, raw_scores):
+                        if score <= 0:
+                            continue
+                        if allowed_docs and chunk.get("metadata", {}).get("document_id") not in allowed_docs:
+                            continue
+                        scored_pairs.append((chunk, score))
 
-                for chunk, score in scored_pairs:
-                    if score <= 0:
-                        continue
-                    norm_bm25 = float(score) / float(max_bm25)
-                    cid = chunk["chunk_id"]
-                    if cid in merged:
-                        merged[cid]["bm25_score"] = round(norm_bm25, 4)
-                    else:
-                        merged[cid] = {
-                            "chunk_id": cid,
-                            "text": chunk["text"],
-                            "metadata": chunk.get("metadata", {}),
-                            "similarity": 0.0,
-                            "bm25_score": round(norm_bm25, 4),
-                        }
-            else:
-                # Fallback for very small corpora (e.g., 1-2 chunks where BM25 IDF is 0)
-                q_set = set(query_tokens)
-                for chunk in workspace_chunks:
-                    c_tokens = set(_tokenize(chunk["text"]))
-                    overlap = len(q_set & c_tokens) / len(q_set)
-                    if overlap <= 0:
-                        continue
-                    cid = chunk["chunk_id"]
-                    if cid in merged:
-                        merged[cid]["bm25_score"] = round(overlap, 4)
-                    else:
-                        merged[cid] = {
-                            "chunk_id": cid,
-                            "text": chunk["text"],
-                            "metadata": chunk.get("metadata", {}),
-                            "similarity": 0.0,
-                            "bm25_score": round(overlap, 4),
-                        }
+                    scored_pairs.sort(key=lambda pair: pair[1], reverse=True)
+                    for chunk, score in scored_pairs[: k * 3]:
+                        norm_bm25 = float(score) / float(max_bm25)
+                        cid = chunk["chunk_id"]
+                        if cid in merged:
+                            merged[cid]["bm25_score"] = round(norm_bm25, 4)
+                        else:
+                            merged[cid] = {
+                                "chunk_id": cid,
+                                "text": chunk["text"],
+                                "metadata": chunk.get("metadata", {}),
+                                "similarity": 0.0,
+                                "bm25_score": round(norm_bm25, 4),
+                            }
+                else:
+                    # Fallback for tiny corpora (1-2 chunks where BM25 IDF is 0)
+                    q_set = set(query_tokens)
+                    for chunk in workspace_chunks:
+                        if allowed_docs and chunk.get("metadata", {}).get("document_id") not in allowed_docs:
+                            continue
+                        c_tokens = set(tokenize(chunk["text"]))
+                        overlap = len(q_set & c_tokens) / len(q_set)
+                        if overlap <= 0:
+                            continue
+                        cid = chunk["chunk_id"]
+                        if cid in merged:
+                            merged[cid]["bm25_score"] = round(overlap, 4)
+                        else:
+                            merged[cid] = {
+                                "chunk_id": cid,
+                                "text": chunk["text"],
+                                "metadata": chunk.get("metadata", {}),
+                                "similarity": 0.0,
+                                "bm25_score": round(overlap, 4),
+                            }
 
         # 3. Combine scores, filter by threshold, deduplicate, and optionally rerank
         query_terms = set(t for t in query_tokens if len(t) >= 3)
@@ -125,7 +126,6 @@ class RetrievalService:
             bm25_norm = item["bm25_score"]
             hybrid_score = alpha * sem + (1.0 - alpha) * bm25_norm
 
-            # Keep if either semantic similarity or hybrid score clears threshold
             if max(sem, hybrid_score) < threshold:
                 continue
 
@@ -136,7 +136,7 @@ class RetrievalService:
 
             rank_score = hybrid_score
             if self.settings.RETRIEVAL_ENABLE_RERANKING and query_terms:
-                chunk_terms = set(_tokenize(norm_text))
+                chunk_terms = set(tokenize(norm_text))
                 coverage = len(query_terms & chunk_terms) / len(query_terms)
                 exact_phrase_bonus = 0.08 if query_lower and query_lower in norm_text else 0.0
                 rank_score = 0.80 * hybrid_score + 0.20 * coverage + exact_phrase_bonus

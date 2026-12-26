@@ -1,4 +1,6 @@
-from typing import Dict, List
+import threading
+import time
+from typing import Dict, List, Optional
 from google import genai
 from google.genai import types
 
@@ -6,6 +8,19 @@ from app.config import get_settings
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
+_LLM_SEMAPHORE: Optional[threading.Semaphore] = None
+_SEMAPHORE_LOCK = threading.Lock()
+
+
+def _get_llm_semaphore() -> threading.Semaphore:
+    global _LLM_SEMAPHORE
+    if _LLM_SEMAPHORE is None:
+        with _SEMAPHORE_LOCK:
+            if _LLM_SEMAPHORE is None:
+                _LLM_SEMAPHORE = threading.Semaphore(
+                    max(1, get_settings().GEMINI_MAX_CONCURRENT_REQUESTS)
+                )
+    return _LLM_SEMAPHORE
 
 FALLBACK_RESPONSE = (
     "I couldn't find enough relevant information in your uploaded documents to answer that question reliably."
@@ -109,8 +124,7 @@ class LLMService:
             f"User Question: {question}"
         )
 
-        resp = self.client.models.generate_content(
-            model=self.settings.GEMINI_CHAT_MODEL,
+        resp = self._generate_with_retry(
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
@@ -124,9 +138,37 @@ class LLMService:
         config = types.GenerateContentConfig(temperature=0.3)
         if system_instruction:
             config.system_instruction = system_instruction
-        resp = self.client.models.generate_content(
-            model=self.settings.GEMINI_CHAT_MODEL,
-            contents=prompt,
-            config=config,
-        )
+        resp = self._generate_with_retry(contents=prompt, config=config)
         return (resp.text or "").strip()
+
+    def _generate_with_retry(
+        self,
+        contents: str,
+        config: types.GenerateContentConfig,
+        max_retries: int = 3,
+    ):
+        client = self.client  # fail fast if GEMINI_API_KEY is missing
+        sem = _get_llm_semaphore()
+        delay = 1.0
+        last_error: Exception | None = None
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                with sem:
+                    return client.models.generate_content(
+                        model=self.settings.GEMINI_CHAT_MODEL,
+                        contents=contents,
+                        config=config,
+                    )
+            except ValueError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Gemini LLM attempt %d/%d failed: %s", attempt, max_retries, exc
+                )
+                if attempt < max_retries:
+                    time.sleep(delay)
+                    delay *= 2
+
+        raise RuntimeError(f"Gemini generation failed after {max_retries} attempts: {last_error}")

@@ -10,6 +10,7 @@ from app.database.connection import get_db
 from app.database.repository import DocumentRepository
 from app.schemas.document import DocumentOut, DocumentStatusOut, DocumentUploadResponse
 from app.services.auth_service import AuthContext, get_current_user
+from app.services.bm25_cache import bm25_cache
 from app.services.job_queue import ingestion_queue
 from app.services.vector_store import VectorStoreService
 from app.utils.file_validation import compute_sha256, validate_file_content
@@ -125,6 +126,7 @@ def delete_document(
 
     try:
         VectorStoreService().delete_by_document(document_id, current_user.workspace_id)
+        bm25_cache.remove_document(current_user.workspace_id, document_id)
     except Exception as exc:
         logger.error("Vector deletion failed for document %s: %s", document_id, exc)
         raise HTTPException(
@@ -154,6 +156,7 @@ def reprocess_document(
         return DocumentOut.model_validate(doc)
 
     VectorStoreService().delete_by_document(document_id, current_user.workspace_id)
+    bm25_cache.remove_document(current_user.workspace_id, document_id)
     updated = repo.update_status(doc.id, status="uploaded", chunk_count=0, error_message=None)
 
     ingestion_queue.enqueue(doc.id, current_user.workspace_id)

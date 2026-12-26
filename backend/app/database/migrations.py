@@ -13,6 +13,10 @@ MIGRATIONS = [
         "002_ingestion_jobs_table",
         "Ensure ingestion_jobs table exists for durable background processing",
     ),
+    (
+        "003_ingestion_job_leases",
+        "Add worker_id and lease_expires_at columns to ingestion_jobs",
+    ),
 ]
 
 
@@ -58,3 +62,19 @@ def run_migrations(engine: Engine) -> None:
                 {"v": "002_ingestion_jobs_table", "d": MIGRATIONS[1][1]},
             )
             logger.info("Applied migration 002_ingestion_jobs_table")
+
+        if "003_ingestion_job_leases" not in applied:
+            if inspector.has_table("ingestion_jobs"):
+                cols = {c["name"] for c in inspector.get_columns("ingestion_jobs")}
+                if "worker_id" not in cols:
+                    conn.execute(text("ALTER TABLE ingestion_jobs ADD COLUMN worker_id VARCHAR(64)"))
+                if "lease_expires_at" not in cols:
+                    conn.execute(text("ALTER TABLE ingestion_jobs ADD COLUMN lease_expires_at TIMESTAMP"))
+            conn.execute(
+                text(
+                    "INSERT INTO schema_migrations (version, description) "
+                    "VALUES (:v, :d)"
+                ),
+                {"v": "003_ingestion_job_leases", "d": MIGRATIONS[2][1]},
+            )
+            logger.info("Applied migration 003_ingestion_job_leases")
