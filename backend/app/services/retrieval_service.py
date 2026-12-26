@@ -63,6 +63,7 @@ class RetrievalService:
             workspace_chunks = self.vector_store.get_workspace_chunks(
                 workspace_id=workspace_id,
                 document_ids=document_ids,
+                limit=500,
             )
 
         if workspace_chunks and query_tokens:

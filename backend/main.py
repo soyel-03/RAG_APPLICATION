@@ -7,12 +7,19 @@ from app.config import get_settings
 from app.database.connection import init_db
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.security import SecurityHeadersMiddleware
+from app.services.job_queue import ingestion_queue
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings = get_settings()
+    settings.validate_production_config()
     init_db()
-    yield
+    ingestion_queue.start()
+    try:
+        yield
+    finally:
+        ingestion_queue.shutdown()
 
 
 def create_app() -> FastAPI:

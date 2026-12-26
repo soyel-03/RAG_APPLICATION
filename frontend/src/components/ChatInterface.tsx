@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { memo, useCallback, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -14,11 +14,10 @@ import {
   Sparkles,
   User,
   Check,
-  PanelRightOpen,
   AlertCircle,
   AlertTriangle,
 } from "lucide-react";
-import { AnswerStyle, ChatMessage, Citation } from "@/types";
+import { AnswerStyle, ChatMessage } from "@/types";
 
 const SUGGESTED_QUESTIONS = [
   "Summarise this document.",
@@ -27,6 +26,74 @@ const SUGGESTED_QUESTIONS = [
   "What are the important conclusions?",
 ];
 
+interface MessageBubbleProps {
+  msg: ChatMessage;
+  isCopied: boolean;
+  onCopy: (id: string, text: string) => void;
+}
+
+const ChatMessageBubble = memo(function ChatMessageBubble({
+  msg,
+  isCopied,
+  onCopy,
+}: MessageBubbleProps) {
+  return (
+    <div className={`flex gap-2.5 sm:gap-3.5 ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
+      {msg.role === "assistant" && (
+        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white sm:h-8 sm:w-8">
+          <Bot className="h-4 w-4" />
+        </div>
+      )}
+
+      <div
+        className={`min-w-0 max-w-[90%] break-words rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed sm:max-w-[82%] sm:px-4 sm:py-3 ${
+          msg.role === "user"
+            ? "bg-indigo-600 text-white"
+            : "border border-zinc-200 bg-white text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+        }`}
+      >
+        {msg.role === "user" ? (
+          <p className="whitespace-pre-wrap">{msg.content}</p>
+        ) : (
+          <div className="prose prose-sm max-w-none overflow-x-auto dark:prose-invert prose-p:leading-relaxed prose-pre:overflow-x-auto">
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm, remarkMath]}
+              rehypePlugins={[rehypeKatex]}
+            >
+              {msg.content}
+            </ReactMarkdown>
+          </div>
+        )}
+
+        {msg.role === "assistant" && (
+          <div className="mt-2.5 flex items-center justify-end border-t border-zinc-100 pt-2 dark:border-zinc-800">
+            <button
+              onClick={() => onCopy(msg.id, msg.content)}
+              className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+            >
+              {isCopied ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-500" /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" /> Copy
+                </>
+              )}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {msg.role === "user" && (
+        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-zinc-200 text-zinc-700 sm:h-8 sm:w-8 dark:bg-zinc-800 dark:text-zinc-300">
+          <User className="h-4 w-4" />
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface ChatInterfaceProps {
   messages: ChatMessage[];
   isLoading: boolean;
@@ -34,8 +101,6 @@ interface ChatInterfaceProps {
   answerStyle: AnswerStyle;
   onChangeAnswerStyle: (style: AnswerStyle) => void;
   onSendMessage: (question: string) => Promise<void>;
-  onSelectCitation: (citation: Citation) => void;
-  onToggleSourcePanel: () => void;
   hasDocuments: boolean;
   onGoToDocuments: () => void;
   geminiConfigured?: boolean;
@@ -48,8 +113,6 @@ export function ChatInterface({
   answerStyle,
   onChangeAnswerStyle,
   onSendMessage,
-  onSelectCitation,
-  onToggleSourcePanel,
   hasDocuments,
   onGoToDocuments,
   geminiConfigured = true,
@@ -67,11 +130,11 @@ export function ChatInterface({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   };
 
-  const handleCopy = (id: string, text: string) => {
+  const handleCopy = useCallback((id: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 1500);
-  };
+  }, []);
 
   const handleExport = () => {
     const md = messages
@@ -87,10 +150,10 @@ export function ChatInterface({
   };
 
   return (
-    <div className="flex h-full flex-1 flex-col">
+    <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
       {/* Top Bar */}
-      <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3 dark:border-zinc-800">
-        <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between border-b border-zinc-200 px-3.5 py-2.5 sm:px-5 sm:py-3 dark:border-zinc-800">
+        <div className="flex items-center gap-2.5">
           <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
             Style:
           </label>
@@ -116,18 +179,11 @@ export function ChatInterface({
               Export
             </button>
           )}
-          <button
-            onClick={onToggleSourcePanel}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-          >
-            <PanelRightOpen className="h-3.5 w-3.5" />
-            Sources
-          </button>
         </div>
       </div>
 
       {/* Messages Area */}
-      <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-5 sm:px-8 sm:py-6">
         {!geminiConfigured && (
           <div className="mx-auto mb-5 flex max-w-3xl items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-300">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -146,11 +202,11 @@ export function ChatInterface({
           </div>
         )}
         {messages.length === 0 ? (
-          <div className="mx-auto flex max-w-2xl flex-col items-center justify-center py-12 text-center">
-            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-600/10 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-400">
-              <Sparkles className="h-7 w-7" />
+          <div className="mx-auto flex max-w-2xl flex-col items-center justify-center py-10 text-center sm:py-12">
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600/10 text-indigo-600 sm:h-14 sm:w-14 dark:bg-indigo-500/20 dark:text-indigo-400">
+              <Sparkles className="h-6 w-6 sm:h-7 sm:w-7" />
             </div>
-            <h2 className="text-2xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            <h2 className="text-xl font-semibold tracking-tight text-zinc-900 sm:text-2xl dark:text-zinc-100">
               Ask anything about your documents
             </h2>
             <p className="mt-2 max-w-md text-sm text-zinc-500 dark:text-zinc-400">
@@ -179,84 +235,20 @@ export function ChatInterface({
             </div>
           </div>
         ) : (
-          <div className="mx-auto max-w-3xl space-y-6">
+          <div className="mx-auto max-w-3xl space-y-5 sm:space-y-6">
             {messages.map((msg) => (
-              <div
+              <ChatMessageBubble
                 key={msg.id}
-                className={`flex gap-3.5 ${msg.role === "user" ? "justify-end" : "justify-start"}`}
-              >
-                {msg.role === "assistant" && (
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white">
-                    <Bot className="h-4 w-4" />
-                  </div>
-                )}
-
-                <div
-                  className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-                    msg.role === "user"
-                      ? "bg-indigo-600 text-white"
-                      : "border border-zinc-200 bg-white text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-                  }`}
-                >
-                  {msg.role === "user" ? (
-                    <p className="whitespace-pre-wrap">{msg.content}</p>
-                  ) : (
-                    <div className="prose prose-sm max-w-none dark:prose-invert">
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm, remarkMath]}
-                        rehypePlugins={[rehypeKatex]}
-                      >
-                        {msg.content}
-                      </ReactMarkdown>
-                    </div>
-                  )}
-
-                  {msg.role === "assistant" && (
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-2 dark:border-zinc-800">
-                      <div className="flex flex-wrap gap-1.5">
-                        {msg.citations?.map((cite) => (
-                          <button
-                            key={cite.chunk_id}
-                            onClick={() => onSelectCitation(cite)}
-                            className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
-                          >
-                            Source {cite.source_number}: {cite.filename}
-                            {cite.page_number !== null && cite.page_number !== undefined
-                              ? ` (p.${cite.page_number})`
-                              : ""}
-                          </button>
-                        ))}
-                      </div>
-                      <button
-                        onClick={() => handleCopy(msg.id, msg.content)}
-                        className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                      >
-                        {copiedId === msg.id ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-500" /> Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" /> Copy
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {msg.role === "user" && (
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
-                    <User className="h-4 w-4" />
-                  </div>
-                )}
-              </div>
+                msg={msg}
+                isCopied={copiedId === msg.id}
+                onCopy={handleCopy}
+              />
             ))}
 
             {isLoading && (
               <div className="flex items-center gap-3 text-sm text-zinc-500">
                 <Loader2 className="h-4 w-4 animate-spin text-indigo-500" />
-                Searching documents and generating grounded answer...
+                Searching documents and generating answer...
               </div>
             )}
 
@@ -274,20 +266,20 @@ export function ChatInterface({
       {/* Input Box */}
       <form
         onSubmit={handleSubmit}
-        className="border-t border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950"
+        className="border-t border-zinc-200 bg-white p-3 sm:p-4 dark:border-zinc-800 dark:bg-zinc-950"
       >
-        <div className="mx-auto flex max-w-3xl items-center gap-2 rounded-2xl border border-zinc-300 bg-zinc-50 px-4 py-2 focus-within:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900">
+        <div className="mx-auto flex max-w-3xl items-center gap-2 rounded-2xl border border-zinc-300 bg-zinc-50 px-3.5 py-2 focus-within:border-indigo-500 sm:px-4 dark:border-zinc-700 dark:bg-zinc-900">
           <input
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Ask a question about your uploaded documents..."
-            className="flex-1 bg-transparent text-sm text-zinc-900 placeholder-zinc-400 focus:outline-none dark:text-zinc-100"
+            className="min-w-0 flex-1 bg-transparent text-sm text-zinc-900 placeholder-zinc-400 focus:outline-none dark:text-zinc-100"
           />
           <button
             type="submit"
             disabled={!input.trim() || isLoading}
-            className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:opacity-40"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:opacity-40"
           >
             <Send className="h-4 w-4" />
           </button>

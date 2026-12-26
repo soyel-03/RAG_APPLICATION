@@ -20,7 +20,7 @@ class VectorStoreService:
     @property
     def client(self) -> chromadb.PersistentClient:
         if self._client is None:
-            self._client = chromadb.PersistentClient(path=self.settings.CHROMA_PERSIST_DIRECTORY)
+            self._client = chromadb.PersistentClient(path=self.settings.resolved_chroma_dir)
         return self._client
 
     @property

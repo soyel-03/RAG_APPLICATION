@@ -2,17 +2,15 @@ from pathlib import Path
 from typing import List
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database.connection import SessionLocal, get_db
+from app.database.connection import get_db
 from app.database.repository import DocumentRepository
 from app.schemas.document import DocumentOut, DocumentStatusOut, DocumentUploadResponse
 from app.services.auth_service import AuthContext, get_current_user
-from app.services.chunking_service import chunk_pages
-from app.services.document_processor import extract_document_pages
-from app.services.embedding_service import EmbeddingService
+from app.services.job_queue import ingestion_queue
 from app.services.vector_store import VectorStoreService
 from app.utils.file_validation import compute_sha256, validate_file_content
 from app.utils.logging import get_logger
@@ -21,66 +19,8 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
 
-def run_ingestion_job(
-    doc_id: str,
-    workspace_id: str,
-    storage_path: str,
-    file_type: str,
-    filename: str,
-) -> None:
-    """Background ingestion pipeline with its own isolated DB session."""
-    settings = get_settings()
-    db = SessionLocal()
-    repo = DocumentRepository(db)
-    page_count = None
-    try:
-        repo.update_status(doc_id, "processing")
-
-        pages = extract_document_pages(storage_path, file_type)
-        page_numbers = [p.page_number for p in pages if p.page_number is not None]
-        page_count = max(page_numbers) if page_numbers else None
-
-        chunks = chunk_pages(
-            pages=pages,
-            document_id=doc_id,
-            filename=filename,
-            chunk_size=settings.CHUNK_SIZE,
-            chunk_overlap=settings.CHUNK_OVERLAP,
-        )
-        if not chunks:
-            raise ValueError("No text chunks could be generated from the document.")
-
-        embedding_service = EmbeddingService()
-        embeddings = embedding_service.embed_texts([c.text for c in chunks])
-
-        vector_store = VectorStoreService()
-        # Ensure clean state if retrying/reprocessing
-        vector_store.delete_by_document(doc_id, workspace_id)
-        vector_store.upsert_chunks(chunks, embeddings, workspace_id)
-
-        repo.update_status(
-            doc_id,
-            status="completed",
-            chunk_count=len(chunks),
-            page_count=page_count,
-            error_message=None,
-        )
-    except Exception as exc:
-        logger.error("Background ingestion failed for document %s: %s", doc_id, exc)
-        repo.update_status(
-            doc_id,
-            status="failed",
-            chunk_count=0,
-            page_count=page_count,
-            error_message=str(exc),
-        )
-    finally:
-        db.close()
-
-
 @router.post("/upload", response_model=DocumentUploadResponse, status_code=202)
 async def upload_documents(
-    background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
     current_user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -108,7 +48,7 @@ async def upload_documents(
             continue
 
         doc_id = str(uuid.uuid4())
-        upload_dir = (Path(settings.UPLOAD_DIRECTORY).resolve() / workspace_id).resolve()
+        upload_dir = (Path(settings.resolved_upload_dir).resolve() / workspace_id).resolve()
         upload_dir.mkdir(parents=True, exist_ok=True)
         dest_path = (upload_dir / f"{doc_id}_{safe_name}").resolve()
         if not str(dest_path).startswith(str(upload_dir)):
@@ -127,14 +67,7 @@ async def upload_documents(
             storage_path=str(dest_path),
         )
 
-        background_tasks.add_task(
-            run_ingestion_job,
-            doc.id,
-            workspace_id,
-            str(dest_path),
-            file_type,
-            safe_name,
-        )
+        ingestion_queue.enqueue(doc.id, workspace_id)
         results.append(DocumentOut.model_validate(doc))
 
     return DocumentUploadResponse(
@@ -193,7 +126,11 @@ def delete_document(
     try:
         VectorStoreService().delete_by_document(document_id, current_user.workspace_id)
     except Exception as exc:
-        logger.warning("Failed to delete vectors for %s: %s", document_id, exc)
+        logger.error("Vector deletion failed for document %s: %s", document_id, exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not remove document vectors. Please retry deletion.",
+        ) from exc
 
     storage_file = Path(doc.storage_path)
     if storage_file.exists():
@@ -206,7 +143,6 @@ def delete_document(
 @router.post("/{document_id}/reprocess", response_model=DocumentOut, status_code=202)
 def reprocess_document(
     document_id: str,
-    background_tasks: BackgroundTasks,
     current_user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -220,12 +156,5 @@ def reprocess_document(
     VectorStoreService().delete_by_document(document_id, current_user.workspace_id)
     updated = repo.update_status(doc.id, status="uploaded", chunk_count=0, error_message=None)
 
-    background_tasks.add_task(
-        run_ingestion_job,
-        doc.id,
-        current_user.workspace_id,
-        doc.storage_path,
-        doc.file_type,
-        doc.original_filename,
-    )
+    ingestion_queue.enqueue(doc.id, current_user.workspace_id)
     return DocumentOut.model_validate(updated)

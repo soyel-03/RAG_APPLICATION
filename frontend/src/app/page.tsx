@@ -11,7 +11,6 @@ import {
   fetchChats,
   fetchCurrentUser,
   fetchDocuments,
-  fetchDocumentStatus,
   fetchSettings,
   getStoredToken,
   renameChat,
@@ -25,7 +24,6 @@ import {
   AppSettings,
   ChatMessage,
   ChatSession,
-  Citation,
   DocumentItem,
   UserProfile,
 } from "@/types";
@@ -33,7 +31,6 @@ import { AuthScreen } from "@/components/AuthScreen";
 import { Sidebar } from "@/components/Sidebar";
 import { ChatInterface } from "@/components/ChatInterface";
 import { DocumentManager } from "@/components/DocumentManager";
-import { SourcePanel } from "@/components/SourcePanel";
 import { SettingsModal } from "@/components/SettingsModal";
 
 export default function HomePage() {
@@ -47,9 +44,6 @@ export default function HomePage() {
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [activeView, setActiveView] = useState<"chat" | "documents">("chat");
 
-  const [citations, setCitations] = useState<Citation[]>([]);
-  const [activeCitation, setActiveCitation] = useState<Citation | null>(null);
-  const [sourcePanelOpen, setSourcePanelOpen] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
@@ -93,38 +87,24 @@ export default function HomePage() {
   }, [loadWorkspaceData]);
 
   // Poll background processing status for any documents in 'uploaded' or 'processing'
+  const hasPendingDocs = documents.some(
+    (d) => d.processing_status === "uploaded" || d.processing_status === "processing"
+  );
+
   useEffect(() => {
-    const pending = documents.filter(
-      (d) => d.processing_status === "uploaded" || d.processing_status === "processing"
-    );
-    if (pending.length === 0) return;
+    if (!hasPendingDocs) return;
 
     const timer = setInterval(async () => {
       try {
-        const updates = await Promise.all(pending.map((d) => fetchDocumentStatus(d.id)));
-        const byId = new Map(updates.map((u) => [u.id, u]));
-        setDocuments((prev) =>
-          prev.map((doc) => {
-            const u = byId.get(doc.id);
-            return u
-              ? {
-                  ...doc,
-                  processing_status: u.processing_status,
-                  chunk_count: u.chunk_count,
-                  page_count: u.page_count,
-                  error_message: u.error_message,
-                  updated_at: u.updated_at,
-                }
-              : doc;
-          })
-        );
+        const updatedList = await fetchDocuments();
+        setDocuments(updatedList);
       } catch {
         // ignore transient poll error
       }
     }, 2000);
 
     return () => clearInterval(timer);
-  }, [documents]);
+  }, [hasPendingDocs]);
 
   const handleAuthenticated = async (profile: UserProfile) => {
     setUser(profile);
@@ -137,10 +117,8 @@ export default function HomePage() {
     setChats([]);
     setDocuments([]);
     setMessages([]);
-    setCitations([]);
     setActiveChatId(null);
     setSelectedDocIds([]);
-    setSourcePanelOpen(false);
   };
 
   const handleSelectChat = async (chatId: string) => {
@@ -151,8 +129,6 @@ export default function HomePage() {
       const detail = await fetchChatDetail(chatId);
       const msgs = detail.messages || [];
       setMessages(msgs);
-      const lastAssistant = [...msgs].reverse().find((m) => m.role === "assistant");
-      setCitations(lastAssistant?.citations || []);
     } catch (err) {
       setChatError(err instanceof Error ? err.message : "Failed to load chat");
     }
@@ -161,8 +137,6 @@ export default function HomePage() {
   const handleNewChat = () => {
     setActiveChatId(null);
     setMessages([]);
-    setCitations([]);
-    setActiveCitation(null);
     setChatError(null);
     setMobileSidebarOpen(false);
   };
@@ -220,11 +194,6 @@ export default function HomePage() {
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
-      setCitations(res.citations);
-      if (res.citations.length > 0) {
-        setActiveCitation(res.citations[0]);
-        setSourcePanelOpen(true);
-      }
     } catch (err) {
       setChatError(err instanceof Error ? err.message : "Failed to generate answer");
     } finally {
@@ -356,21 +325,9 @@ export default function HomePage() {
               answerStyle={answerStyle}
               onChangeAnswerStyle={setAnswerStyle}
               onSendMessage={handleSendMessage}
-              onSelectCitation={(cite) => {
-                setActiveCitation(cite);
-                setSourcePanelOpen(true);
-              }}
-              onToggleSourcePanel={() => setSourcePanelOpen((o) => !o)}
               hasDocuments={documents.length > 0}
               onGoToDocuments={() => setActiveView("documents")}
               geminiConfigured={appSettings ? appSettings.gemini_configured : true}
-            />
-            <SourcePanel
-              citations={citations}
-              activeCitation={activeCitation}
-              isOpen={sourcePanelOpen}
-              onClose={() => setSourcePanelOpen(false)}
-              onSelectCitation={setActiveCitation}
             />
           </div>
         )}

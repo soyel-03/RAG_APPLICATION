@@ -38,10 +38,17 @@ def ready():
         db_ok = False
 
     chroma_ok = VectorStoreService().health_check()
+    jwt_ok = True
+    try:
+        _ = settings.jwt_secret
+    except RuntimeError:
+        jwt_ok = False
+
     return {
-        "status": "ready" if (db_ok and chroma_ok) else "degraded",
+        "status": "ready" if (db_ok and chroma_ok and jwt_ok) else "degraded",
         "database": db_ok,
         "chromadb": chroma_ok,
+        "jwt_configured": jwt_ok,
         "gemini_configured": bool(settings.GEMINI_API_KEY),
         "tesseract_available": is_tesseract_available(),
     }

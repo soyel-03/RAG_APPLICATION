@@ -1,7 +1,10 @@
+import asyncio
 import json
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.database.connection import get_db
 from app.database.repository import ChatRepository, DocumentRepository
 from app.schemas.chat import CitationOut
@@ -19,11 +22,12 @@ router = APIRouter(prefix="/api/chat", tags=["RAG Chat"])
 
 
 @router.post("", response_model=ChatQuestionResponse)
-def ask_question(
+async def ask_question(
     payload: ChatQuestionRequest,
     current_user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    settings = get_settings()
     chat_repo = ChatRepository(db)
     doc_repo = DocumentRepository(db)
     workspace_id = current_user.workspace_id
@@ -50,18 +54,29 @@ def ask_question(
 
     user_msg = chat_repo.add_message(chat.id, role="user", content=payload.question)
 
+    rag = RAGService(
+        retrieval_service=RetrievalService(EmbeddingService(), VectorStoreService()),
+        llm_service=LLMService(),
+    )
+
     try:
-        rag = RAGService(
-            retrieval_service=RetrievalService(EmbeddingService(), VectorStoreService()),
-            llm_service=LLMService(),
+        result = await asyncio.wait_for(
+            asyncio.to_thread(
+                rag.answer_question,
+                question=payload.question,
+                workspace_id=workspace_id,
+                history=history,
+                document_ids=payload.document_ids,
+                answer_style=payload.answer_style,
+            ),
+            timeout=float(settings.GEMINI_TIMEOUT_SECONDS),
         )
-        result = rag.answer_question(
-            question=payload.question,
-            workspace_id=workspace_id,
-            history=history,
-            document_ids=payload.document_ids,
-            answer_style=payload.answer_style,
-        )
+    except asyncio.TimeoutError as exc:
+        logger.warning("RAG request timed out for chat %s", chat.id)
+        raise HTTPException(
+            status_code=504,
+            detail="The AI response took too long. Please try again.",
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

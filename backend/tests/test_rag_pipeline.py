@@ -183,19 +183,24 @@ def test_auth_and_cross_user_isolation(tmp_path: Path, monkeypatch):
         assert client.delete(f"/api/chats/{chat_id}", headers=headers_b).status_code == 404
 
         # User A uploads a document (mock embedding so no external Gemini call needed)
-        with patch("app.api.documents.EmbeddingService.embed_texts", return_value=[[0.1, 0.2, 0.3]]):
+        import time
+        with patch("app.services.job_queue.EmbeddingService.embed_texts", return_value=[[0.1, 0.2, 0.3]]):
             up = client.post(
                 "/api/documents/upload",
                 files={"files": ("alice_secret.txt", b"Alice confidential notes about Project Orion.", "text/plain")},
                 headers=headers_a,
             )
-        assert up.status_code == 202
-        doc_id = up.json()["documents"][0]["id"]
+            assert up.status_code == 202
+            doc_id = up.json()["documents"][0]["id"]
 
-        # Status endpoint reflects completed background processing
-        st = client.get(f"/api/documents/{doc_id}/status", headers=headers_a)
-        assert st.status_code == 200
-        assert st.json()["processing_status"] == "completed"
+            # Poll background worker status until completed
+            for _ in range(30):
+                st = client.get(f"/api/documents/{doc_id}/status", headers=headers_a)
+                assert st.status_code == 200
+                if st.json()["processing_status"] == "completed":
+                    break
+                time.sleep(0.1)
+            assert st.json()["processing_status"] == "completed"
 
         # User B cannot see, check status, delete, or query User A's document
         assert client.get("/api/documents", headers=headers_b).json() == []
@@ -214,6 +219,74 @@ def test_auth_and_cross_user_isolation(tmp_path: Path, monkeypatch):
         # User A can delete their own document and chat
         assert client.delete(f"/api/documents/{doc_id}", headers=headers_a).status_code == 200
         assert client.delete(f"/api/chats/{chat_id}", headers=headers_a).status_code == 200
+
+
+def test_full_registration_login_persistence_and_jwt_validation():
+    from app.config import Settings
+    from app.database.connection import SessionLocal
+    from app.database.models import User
+
+    email = f"TestUser_{uuid.uuid4().hex[:8]}@Example.COM"
+    password = "StrongPassword123!"
+
+    with TestClient(app) as client:
+        # 1. Register user
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": f"  {email}  ", "full_name": "Test User", "password": password},
+        )
+        assert reg.status_code == 201, reg.text
+        token = reg.json()["access_token"]
+        ws_id = reg.json()["user"]["workspace_id"]
+
+        # 2. Verify DB record & hashed password
+        db = SessionLocal()
+        try:
+            user_row = db.query(User).filter(User.email == email.lower().strip()).first()
+            assert user_row is not None
+            assert user_row.hashed_password != password
+            assert user_row.hashed_password.startswith("$2")
+        finally:
+            db.close()
+
+        # 3. Duplicate registration rejected (case-insensitive)
+        dup = client.post(
+            "/api/auth/register",
+            json={"email": email.lower(), "full_name": "Dup", "password": password},
+        )
+        assert dup.status_code == 409
+
+        # 4. Login with normalized email succeeds
+        login_ok = client.post(
+            "/api/auth/login",
+            json={"email": f" {email.lower()} ", "password": password},
+        )
+        assert login_ok.status_code == 200
+        assert login_ok.json()["user"]["workspace_id"] == ws_id
+
+        # 5. Wrong password rejected
+        login_bad = client.post(
+            "/api/auth/login",
+            json={"email": email, "password": "WrongPassword!"},
+        )
+        assert login_bad.status_code == 401
+
+        # 6. Session restoration via /api/auth/me
+        me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert me.status_code == 200
+        assert me.json()["email"] == email.lower().strip()
+
+        # 7. Invalid token rejected
+        bad_me = client.get("/api/auth/me", headers={"Authorization": "Bearer invalid.jwt.token"})
+        assert bad_me.status_code == 401
+
+    # 8. Production config requires persistent JWT_SECRET_KEY
+    prod_settings = Settings(ENVIRONMENT="production", JWT_SECRET_KEY="")
+    try:
+        prod_settings.validate_production_config()
+        assert False, "Expected RuntimeError when JWT_SECRET_KEY is missing in production"
+    except RuntimeError:
+        pass
 
 
 def test_embedding_service_fails_fast_without_api_key(monkeypatch):

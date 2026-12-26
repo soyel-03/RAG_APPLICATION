@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
@@ -12,7 +13,9 @@ from app.services.auth_service import (
     validate_email_format,
     verify_password,
 )
+from app.utils.logging import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 
@@ -24,20 +27,36 @@ def register(payload: UserRegisterRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     repo = UserRepository(db)
-    if repo.get_by_email(email):
+    try:
+        if repo.get_by_email(email):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            )
+
+        hashed = hash_password(payload.password)
+        user, workspace = repo.create_user_with_workspace(
+            email=email,
+            full_name=payload.full_name,
+            hashed_password=hashed,
+        )
+    except HTTPException:
+        raise
+    except IntegrityError as exc:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists.",
-        )
+        ) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error("Database error during registration: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database error while creating account. Please try again.",
+        ) from exc
 
-    hashed = hash_password(payload.password)
-    user, workspace = repo.create_user_with_workspace(
-        email=email,
-        full_name=payload.full_name,
-        hashed_password=hashed,
-    )
     token = create_access_token(user.id, workspace.id)
-
     return AuthResponse(
         access_token=token,
         user=UserOut(
@@ -58,7 +77,15 @@ def login(payload: UserLoginRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     repo = UserRepository(db)
-    user = repo.get_by_email(email)
+    try:
+        user = repo.get_by_email(email)
+    except SQLAlchemyError as exc:
+        logger.error("Database error during login: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service temporarily unavailable. Please try again.",
+        ) from exc
+
     if not user or not verify_password(payload.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

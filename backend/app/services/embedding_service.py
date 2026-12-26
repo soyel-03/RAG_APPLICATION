@@ -1,3 +1,5 @@
+from collections import OrderedDict
+import threading
 import time
 from typing import List
 from google import genai
@@ -6,6 +8,10 @@ from app.config import get_settings
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+_QUERY_CACHE_LOCK = threading.Lock()
+_QUERY_EMBEDDING_CACHE: OrderedDict[tuple[str, str], List[float]] = OrderedDict()
+_MAX_QUERY_CACHE = 128
 
 
 class EmbeddingService:
@@ -38,9 +44,20 @@ class EmbeddingService:
         return all_embeddings
 
     def embed_query(self, query: str) -> List[float]:
-        """Embed a single user query."""
-        result = self._embed_batch_with_retry([query])
-        return result[0]
+        """Embed a single user query with bounded in-memory caching."""
+        cache_key = (self.settings.GEMINI_EMBEDDING_MODEL, query.strip().lower())
+        with _QUERY_CACHE_LOCK:
+            cached = _QUERY_EMBEDDING_CACHE.get(cache_key)
+            if cached is not None:
+                _QUERY_EMBEDDING_CACHE.move_to_end(cache_key)
+                return cached
+
+        result = self._embed_batch_with_retry([query])[0]
+        with _QUERY_CACHE_LOCK:
+            _QUERY_EMBEDDING_CACHE[cache_key] = result
+            if len(_QUERY_EMBEDDING_CACHE) > _MAX_QUERY_CACHE:
+                _QUERY_EMBEDDING_CACHE.popitem(last=False)
+        return result
 
     def _embed_batch_with_retry(self, batch: List[str], max_retries: int = 3) -> List[List[float]]:
         # Validate client/API key immediately without retrying on missing config
