@@ -343,8 +343,12 @@ def test_atomic_job_claiming_and_expired_lease_recovery():
         db.close()
 
 
-def test_bm25_cache_avoids_rebuild_and_updates_incrementally():
+def test_bm25_cache_avoids_rebuild_and_updates_incrementally(tmp_path: Path, monkeypatch):
+    from app.config import get_settings
     from app.services.bm25_cache import WorkspaceBM25Cache
+
+    monkeypatch.setenv("BM25_DIRECTORY", str(tmp_path / "bm25_inc"))
+    get_settings.cache_clear()
 
     cache = WorkspaceBM25Cache()
     calls = 0
@@ -380,6 +384,108 @@ def test_bm25_cache_avoids_rebuild_and_updates_incrementally():
     chunks4, _ = cache.get_or_build("ws-cache-1", loader)
     assert len(chunks4) == 1
     assert chunks4[0]["chunk_id"] == "d2_c0"
+
+
+def test_worker_lease_renewal():
+    from datetime import datetime, timezone
+    from app.database.connection import SessionLocal, init_db
+    from app.database.models import Document, IngestionJob, User, Workspace
+    from app.services.job_queue import DurableIngestionQueue
+
+    init_db()
+    q = DurableIngestionQueue()
+    db = SessionLocal()
+    try:
+        uid = uuid.uuid4().hex[:8]
+        user = User(email=f"hb_{uid}@example.com", full_name="HB Test", hashed_password="x")
+        db.add(user)
+        db.flush()
+        ws = Workspace(owner_id=user.id, name="HB WS")
+        db.add(ws)
+        db.flush()
+        doc = Document(
+            workspace_id=ws.id,
+            original_filename="hb.txt",
+            file_type="txt",
+            file_size=10,
+            content_hash=uid,
+            processing_status="uploaded",
+            storage_path="/tmp/hb.txt",
+        )
+        db.add(doc)
+        db.flush()
+        job = IngestionJob(
+            document_id=doc.id,
+            workspace_id=ws.id,
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        assert q.claim_job(db, doc.id, worker_id="hb-worker") is True
+        first_lease = db.query(IngestionJob).filter(IngestionJob.document_id == doc.id).first().lease_expires_at
+        assert first_lease is not None
+
+        # Wrong worker cannot renew
+        assert q.renew_lease(db, doc.id, worker_id="other-worker") is False
+        # Owning worker renews lease
+        assert q.renew_lease(db, doc.id, worker_id="hb-worker") is True
+        renewed_lease = db.query(IngestionJob).filter(IngestionJob.document_id == doc.id).first().lease_expires_at
+        assert renewed_lease >= first_lease
+    finally:
+        db.close()
+
+
+def test_bm25_disk_persistence_recovery_and_benchmark(tmp_path: Path, monkeypatch):
+    import time
+    from rank_bm25 import BM25Okapi
+    from app.config import get_settings
+    from app.services.bm25_cache import WorkspaceBM25Cache, tokenize
+
+    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", str(tmp_path / "chroma"))
+    monkeypatch.setenv("UPLOAD_DIRECTORY", str(tmp_path / "uploads"))
+    monkeypatch.setenv("BM25_DIRECTORY", str(tmp_path / "bm25_bench"))
+    get_settings.cache_clear()
+
+    corpus = [
+        {
+            "chunk_id": f"doc_{i}_chunk_{j}",
+            "text": f"Document {i} section {j} describes quantum entanglement, thermodynamics, and polymer chemistry.",
+            "metadata": {"document_id": f"doc_{i}"},
+        }
+        for i in range(40)
+        for j in range(5)
+    ]
+
+    # Measure cold rebuild vs cached BM25 query latency
+    t0 = time.perf_counter()
+    _ = BM25Okapi([tokenize(c["text"]) for c in corpus]).get_scores(tokenize("polymer chemistry"))
+    cold_ms = (time.perf_counter() - t0) * 1000.0
+
+    cache1 = WorkspaceBM25Cache()
+    calls = 0
+
+    def loader():
+        nonlocal calls
+        calls += 1
+        return corpus
+
+    cache1.get_or_build("ws-bench", loader)
+    assert calls == 1
+
+    # Simulate process restart with a fresh cache instance -> recovers from disk without calling loader
+    cache2 = WorkspaceBM25Cache()
+    chunks_rec, bm25_rec = cache2.get_or_build("ws-bench", loader)
+    assert calls == 1
+    assert len(chunks_rec) == len(corpus)
+    assert bm25_rec is not None
+
+    t1 = time.perf_counter()
+    _ = bm25_rec.get_scores(tokenize("polymer chemistry"))
+    cached_ms = (time.perf_counter() - t1) * 1000.0
+    assert cached_ms <= cold_ms or cached_ms < 5.0
 
 
 def test_embedding_service_fails_fast_without_api_key(monkeypatch):

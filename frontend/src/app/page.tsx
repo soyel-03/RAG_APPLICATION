@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Menu } from "lucide-react";
 import {
   askQuestion,
@@ -50,6 +50,7 @@ export default function HomePage() {
 
   const [answerStyle, setAnswerStyle] = useState<AnswerStyle>("detailed");
   const [isAsking, setIsAsking] = useState(false);
+  const isSendingRef = useRef(false);
   const [isUploading, setIsUploading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
 
@@ -155,14 +156,19 @@ export default function HomePage() {
   };
 
   const handleSendMessage = async (question: string) => {
+    const trimmed = question.trim();
+    if (!trimmed || isSendingRef.current) return;
+
+    isSendingRef.current = true;
     setIsAsking(true);
     setChatError(null);
 
+    const tempId = `temp-${Date.now()}`;
     const tempUserMsg: ChatMessage = {
-      id: `temp-${Date.now()}`,
+      id: tempId,
       chat_id: activeChatId || "",
       role: "user",
-      content: question,
+      content: trimmed,
       citations: [],
       created_at: new Date().toISOString(),
     };
@@ -171,7 +177,7 @@ export default function HomePage() {
     try {
       let currentChatId = activeChatId;
       if (!currentChatId) {
-        const created = await createChat(question.slice(0, 60));
+        const created = await createChat(trimmed.slice(0, 60));
         currentChatId = created.id;
         setActiveChatId(currentChatId);
         setChats((prev) => [created, ...prev]);
@@ -179,11 +185,16 @@ export default function HomePage() {
 
       const res = await askQuestion({
         chat_id: currentChatId,
-        question,
+        question: trimmed,
         document_ids: selectedDocIds.length > 0 ? selectedDocIds : undefined,
         answer_style: answerStyle,
       });
 
+      const persistedUserMsg: ChatMessage = {
+        ...tempUserMsg,
+        id: res.user_message_id,
+        chat_id: res.chat_id,
+      };
       const assistantMsg: ChatMessage = {
         id: res.assistant_message_id,
         chat_id: res.chat_id,
@@ -193,10 +204,15 @@ export default function HomePage() {
         created_at: new Date().toISOString(),
       };
 
-      setMessages((prev) => [...prev, assistantMsg]);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? persistedUserMsg : m)).concat(assistantMsg)
+      );
     } catch (err) {
+      // Remove optimistic user message on failure so failed prompts don't linger
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
       setChatError(err instanceof Error ? err.message : "Failed to generate answer");
     } finally {
+      isSendingRef.current = false;
       setIsAsking(false);
     }
   };

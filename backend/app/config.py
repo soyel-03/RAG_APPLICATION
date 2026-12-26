@@ -76,13 +76,16 @@ class Settings(BaseSettings):
     CHROMA_COLLECTION_NAME: str = "documind_chunks"
     DATABASE_URL: str = ""
     UPLOAD_DIRECTORY: str = ""
+    BM25_DIRECTORY: str = ""
     MAX_UPLOAD_SIZE_MB: int = 25
 
     # Background Worker Queue
+    WORKER_MODE: str = "embedded"  # "embedded" | "external"
     INGESTION_WORKERS: int = 2
     INGESTION_MAX_RETRIES: int = 3
     INGESTION_JOB_TIMEOUT_SECONDS: int = 300
-    INGESTION_LEASE_SECONDS: int = 300
+    INGESTION_LEASE_SECONDS: int = 120
+    INGESTION_HEARTBEAT_SECONDS: int = 30
     GEMINI_MAX_CONCURRENT_REQUESTS: int = 5
 
     # Chunking & Retrieval
@@ -116,6 +119,10 @@ class Settings(BaseSettings):
         return _resolve_storage_path(self.UPLOAD_DIRECTORY, "uploads")
 
     @property
+    def resolved_bm25_dir(self) -> str:
+        return _resolve_storage_path(self.BM25_DIRECTORY, "bm25")
+
+    @property
     def resolved_database_url(self) -> str:
         return _resolve_database_url(self.DATABASE_URL)
 
@@ -143,6 +150,7 @@ class Settings(BaseSettings):
     def ensure_directories(self) -> None:
         Path(self.resolved_chroma_dir).mkdir(parents=True, exist_ok=True)
         Path(self.resolved_upload_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.resolved_bm25_dir).mkdir(parents=True, exist_ok=True)
         db_url = self.resolved_database_url
         if db_url.startswith("sqlite:///"):
             db_path = db_url.replace("sqlite:///", "", 1)

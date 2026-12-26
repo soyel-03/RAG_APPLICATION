@@ -36,8 +36,9 @@ def _sanitize_error(exc: Exception) -> str:
 
 class DurableIngestionQueue:
     """
-    Persistent DB-backed ingestion queue with atomic job claiming, lease expiration
-    recovery, bounded worker concurrency, and automatic retry handling.
+    Persistent DB-backed ingestion queue with atomic job claiming, lease renewal
+    heartbeats, crash recovery, bounded worker concurrency, and support for
+    both embedded (single-service) and external (standalone worker.py) execution.
     """
 
     def __init__(self):
@@ -47,8 +48,12 @@ class DurableIngestionQueue:
         self._shutting_down = False
         self._worker_instance_id = f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
-    def start(self) -> None:
+    def start(self, force_embedded: bool = False) -> None:
         settings = get_settings()
+        if not force_embedded and settings.WORKER_MODE.lower() == "external":
+            logger.info("WORKER_MODE=external: FastAPI will enqueue jobs to DB for standalone worker.")
+            return
+
         with self._lock:
             self._shutting_down = False
             if self._executor is None:
@@ -64,7 +69,10 @@ class DurableIngestionQueue:
             executor = self._executor
             self._executor = None
         if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=False)
+            executor.shutdown(wait=True, cancel_futures=False)
+
+    def _make_worker_id(self, worker_id: Optional[str] = None) -> str:
+        return worker_id or f"{self._worker_instance_id}-{threading.get_ident()}"
 
     def claim_job(self, db, document_id: str, worker_id: Optional[str] = None) -> bool:
         """
@@ -74,7 +82,7 @@ class DurableIngestionQueue:
         settings = get_settings()
         now = utc_now()
         lease_until = now + timedelta(seconds=settings.INGESTION_LEASE_SECONDS)
-        wid = worker_id or f"{self._worker_instance_id}-{threading.get_ident()}"
+        wid = self._make_worker_id(worker_id)
 
         stmt = (
             update(IngestionJob)
@@ -103,8 +111,26 @@ class DurableIngestionQueue:
         db.commit()
         return result.rowcount == 1
 
+    def renew_lease(self, db, document_id: str, worker_id: str) -> bool:
+        """Extend lease_expires_at for an actively running job owned by worker_id."""
+        settings = get_settings()
+        now = utc_now()
+        lease_until = now + timedelta(seconds=settings.INGESTION_LEASE_SECONDS)
+        stmt = (
+            update(IngestionJob)
+            .where(
+                IngestionJob.document_id == document_id,
+                IngestionJob.status == "processing",
+                IngestionJob.worker_id == worker_id,
+            )
+            .values(lease_expires_at=lease_until, updated_at=now)
+        )
+        result = db.execute(stmt)
+        db.commit()
+        return result.rowcount == 1
+
     def enqueue(self, document_id: str, workspace_id: str) -> None:
-        """Persist a job in ingestion_jobs and submit it to the bounded worker pool."""
+        """Persist a job in ingestion_jobs and dispatch if running in embedded mode."""
         settings = get_settings()
         db = SessionLocal()
         try:
@@ -132,10 +158,11 @@ class DurableIngestionQueue:
         finally:
             db.close()
 
-        self._submit(document_id)
+        if settings.WORKER_MODE.lower() != "external":
+            self._submit(document_id)
 
-    def recover_pending_jobs(self) -> None:
-        """Re-enqueue any queued jobs or abandoned processing jobs with expired leases."""
+    def fetch_claimable_document_ids(self, limit: int = 10) -> list[str]:
+        """Return document_ids that are queued or have expired processing leases."""
         now = utc_now()
         db = SessionLocal()
         try:
@@ -154,12 +181,16 @@ class DurableIngestionQueue:
                     )
                 )
                 .order_by(IngestionJob.created_at.asc())
+                .limit(limit)
                 .all()
             )
-            doc_ids = [j.document_id for j in pending]
+            return [j.document_id for j in pending]
         finally:
             db.close()
 
+    def recover_pending_jobs(self) -> None:
+        """Re-enqueue any queued jobs or abandoned processing jobs with expired leases."""
+        doc_ids = self.fetch_claimable_document_ids(limit=100)
         if doc_ids:
             logger.info("Recovering %d pending/expired ingestion job(s).", len(doc_ids))
             for doc_id in doc_ids:
@@ -180,15 +211,41 @@ class DurableIngestionQueue:
             self._active_docs.add(document_id)
             self._executor.submit(self._process_job, document_id)
 
+    def _start_heartbeat(self, document_id: str, worker_id: str) -> tuple[threading.Event, threading.Thread]:
+        stop_event = threading.Event()
+        interval = max(5, get_settings().INGESTION_HEARTBEAT_SECONDS)
+
+        def _beat():
+            while not stop_event.wait(interval):
+                if self._shutting_down:
+                    break
+                hb_db = SessionLocal()
+                try:
+                    if not self.renew_lease(hb_db, document_id, worker_id):
+                        break
+                except Exception as exc:
+                    logger.warning("Lease heartbeat failed for %s: %s", document_id, exc)
+                finally:
+                    hb_db.close()
+
+        t = threading.Thread(target=_beat, name=f"lease-hb-{document_id[:8]}", daemon=True)
+        t.start()
+        return stop_event, t
+
     def _process_job(self, document_id: str) -> None:
         settings = get_settings()
         try:
             while not self._shutting_down:
                 db = SessionLocal()
                 page_count: Optional[int] = None
+                worker_id = self._make_worker_id()
+                hb_stop: Optional[threading.Event] = None
+                hb_thread: Optional[threading.Thread] = None
                 try:
-                    if not self.claim_job(db, document_id):
+                    if not self.claim_job(db, document_id, worker_id=worker_id):
                         return
+
+                    hb_stop, hb_thread = self._start_heartbeat(document_id, worker_id)
 
                     doc = db.query(Document).filter(Document.id == document_id).first()
                     if not doc:
@@ -218,7 +275,7 @@ class DurableIngestionQueue:
                     vector_store.delete_by_document(doc.id, doc.workspace_id)
                     vector_store.upsert_chunks(chunks, embeddings, doc.workspace_id)
 
-                    # Incrementally update the cached BM25 lexical index for this workspace
+                    # Incrementally update cached & persisted BM25 index
                     bm25_cache.upsert_document_chunks(
                         doc.workspace_id,
                         doc.id,
@@ -292,6 +349,10 @@ class DurableIngestionQueue:
                     db.commit()
                     return
                 finally:
+                    if hb_stop is not None:
+                        hb_stop.set()
+                    if hb_thread is not None:
+                        hb_thread.join(timeout=1.0)
                     try:
                         db.close()
                     except Exception:
