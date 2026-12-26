@@ -210,6 +210,24 @@ class DurableIngestionQueue:
         db.commit()
         return result.rowcount == 1
 
+    def is_lease_owned(self, db, document_id: str, worker_id: str) -> bool:
+        """Check whether worker_id currently owns an active processing lease."""
+        now = utc_now()
+        row = (
+            db.query(IngestionJob.id)
+            .filter(
+                IngestionJob.document_id == document_id,
+                IngestionJob.status == "processing",
+                IngestionJob.worker_id == worker_id,
+                or_(
+                    IngestionJob.lease_expires_at.is_(None),
+                    IngestionJob.lease_expires_at >= now,
+                ),
+            )
+            .first()
+        )
+        return row is not None
+
     def complete_job_if_owned(self, db, document_id: str, worker_id: str) -> bool:
         """Mark job completed ONLY if worker_id still owns the active processing lease."""
         now = utc_now()
@@ -313,8 +331,11 @@ class DurableIngestionQueue:
             self._active_docs.add(document_id)
             self._executor.submit(self._process_job, document_id)
 
-    def _start_heartbeat(self, document_id: str, worker_id: str) -> tuple[threading.Event, threading.Thread]:
+    def _start_heartbeat(
+        self, document_id: str, worker_id: str
+    ) -> tuple[threading.Event, threading.Event, threading.Thread]:
         stop_event = threading.Event()
+        lease_lost_event = threading.Event()
         interval = max(5, get_settings().INGESTION_HEARTBEAT_SECONDS)
 
         def _beat():
@@ -324,6 +345,12 @@ class DurableIngestionQueue:
                 hb_db = SessionLocal()
                 try:
                     if not self.renew_lease(hb_db, document_id, worker_id):
+                        logger.warning(
+                            "Worker %s lost lease during heartbeat for %s.",
+                            worker_id,
+                            document_id,
+                        )
+                        lease_lost_event.set()
                         break
                 except Exception as exc:
                     logger.warning("Lease heartbeat failed for %s: %s", document_id, exc)
@@ -332,7 +359,7 @@ class DurableIngestionQueue:
 
         t = threading.Thread(target=_beat, name=f"lease-hb-{document_id[:8]}", daemon=True)
         t.start()
-        return stop_event, t
+        return stop_event, lease_lost_event, t
 
     def _process_job(self, document_id: str) -> None:
         settings = get_settings()
@@ -342,12 +369,13 @@ class DurableIngestionQueue:
                 page_count: Optional[int] = None
                 worker_id = self._make_worker_id()
                 hb_stop: Optional[threading.Event] = None
+                lease_lost: Optional[threading.Event] = None
                 hb_thread: Optional[threading.Thread] = None
                 try:
                     if not self.claim_job(db, document_id, worker_id=worker_id):
                         return
 
-                    hb_stop, hb_thread = self._start_heartbeat(document_id, worker_id)
+                    hb_stop, lease_lost, hb_thread = self._start_heartbeat(document_id, worker_id)
 
                     doc = db.query(Document).filter(Document.id == document_id).first()
                     if not doc:
@@ -370,8 +398,21 @@ class DurableIngestionQueue:
                     if not chunks:
                         raise ValueError("No text chunks could be generated from the document.")
 
+                    if lease_lost.is_set() or not self.is_lease_owned(db, doc.id, worker_id):
+                        logger.warning("Worker %s lost lease before embedding for %s.", worker_id, doc.id)
+                        return
+
                     embedding_service = EmbeddingService()
                     embeddings = embedding_service.embed_texts([c.text for c in chunks])
+
+                    # Verify ownership before publishing vector or BM25 changes
+                    if lease_lost.is_set() or not self.is_lease_owned(db, doc.id, worker_id):
+                        logger.warning(
+                            "Worker %s lost lease before indexing for %s; aborting vector/BM25 publish.",
+                            worker_id,
+                            doc.id,
+                        )
+                        return
 
                     vector_store = VectorStoreService()
                     vector_store.delete_by_document(doc.id, doc.workspace_id)
@@ -397,7 +438,7 @@ class DurableIngestionQueue:
                     )
 
                     # Verify we still hold the lease before finalizing completion
-                    if not self.complete_job_if_owned(db, doc.id, worker_id):
+                    if lease_lost.is_set() or not self.complete_job_if_owned(db, doc.id, worker_id):
                         logger.warning(
                             "Worker %s lost lease for document %s before completion; skipping status overwrite.",
                             worker_id,
@@ -415,6 +456,9 @@ class DurableIngestionQueue:
                     return
 
                 except Exception as exc:
+                    if lease_lost is not None and lease_lost.is_set():
+                        logger.warning("Worker %s lost lease for %s during exception; skipping failure update.", worker_id, document_id)
+                        return
                     safe_msg = _sanitize_error(exc)
                     logger.error("Ingestion job failed for %s: %s", document_id, exc)
                     job = (
@@ -422,6 +466,7 @@ class DurableIngestionQueue:
                         .filter(
                             IngestionJob.document_id == document_id,
                             IngestionJob.worker_id == worker_id,
+                            IngestionJob.status == "processing",
                         )
                         .first()
                     )

@@ -734,6 +734,201 @@ def test_pagination_boundaries_and_sqlite_backup_restore(tmp_path: Path):
     assert row == ("backup@example.com",)
 
 
+def test_active_ingestion_aborts_on_lease_loss(tmp_path: Path, monkeypatch):
+    from app.config import get_settings
+    from app.database.connection import SessionLocal, init_db
+    from app.database.models import Document, IngestionJob, User, Workspace
+    from app.services.job_queue import DurableIngestionQueue
+
+    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", str(tmp_path / "chroma_ll"))
+    monkeypatch.setenv("BM25_DIRECTORY", str(tmp_path / "bm25_ll"))
+    get_settings.cache_clear()
+    init_db()
+
+    src_file = tmp_path / "lease_loss.txt"
+    src_file.write_text("Important content that must not be published by a stale worker.", encoding="utf-8")
+
+    db = SessionLocal()
+    try:
+        uid = uuid.uuid4().hex[:8]
+        u = User(email=f"ll_{uid}@example.com", full_name="LeaseLoss", hashed_password="x")
+        db.add(u)
+        db.flush()
+        ws = Workspace(owner_id=u.id, name="LL WS")
+        db.add(ws)
+        db.flush()
+        doc = Document(
+            workspace_id=ws.id,
+            original_filename="lease_loss.txt",
+            file_type="txt",
+            file_size=60,
+            content_hash=uid,
+            processing_status="uploaded",
+            storage_path=str(src_file),
+        )
+        db.add(doc)
+        db.flush()
+        db.add(IngestionJob(document_id=doc.id, workspace_id=ws.id, status="queued"))
+        db.commit()
+        doc_id = doc.id
+        ws_id = ws.id
+    finally:
+        db.close()
+
+    def _steal_lease_during_embed(texts):
+        steal_db = SessionLocal()
+        try:
+            job_row = steal_db.query(IngestionJob).filter(IngestionJob.document_id == doc_id).first()
+            job_row.worker_id = "new-owner-worker"
+            steal_db.commit()
+        finally:
+            steal_db.close()
+        return [[0.5, 0.5, 0.0]]
+
+    q = DurableIngestionQueue()
+    with patch("app.services.job_queue.EmbeddingService.embed_texts", side_effect=_steal_lease_during_embed):
+        with patch("app.services.job_queue.VectorStoreService.upsert_chunks") as mock_upsert:
+            q._process_job(doc_id)
+            # Stale worker must abort before publishing to ChromaDB
+            assert mock_upsert.call_count == 0
+
+    check_db = SessionLocal()
+    try:
+        doc_after = check_db.query(Document).filter(Document.id == doc_id).first()
+        # Stale worker did not overwrite status to completed or failed
+        assert doc_after.processing_status == "processing"
+        # No BM25 snapshot written by stale worker
+        chunks, _ = __import__("app.services.bm25_cache", fromlist=["bm25_cache"]).bm25_cache.get_or_build(ws_id, list)
+        assert chunks == []
+    finally:
+        check_db.close()
+
+
+def test_real_redis_lua_rate_limiter_and_ttl():
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    import pytest
+    import redis
+    from app.middleware.rate_limit import SharedRateLimiter
+
+    redis_url = os.getenv("REDIS_URL", "")
+    if not redis_url:
+        pytest.skip("REDIS_URL not configured in local environment (tested in CI with Redis 7 service).")
+
+    client = redis.Redis.from_url(redis_url, decode_responses=True)
+    lim1 = SharedRateLimiter(redis_client=client)
+    lim2 = SharedRateLimiter(redis_client=client)
+
+    key = f"rl:test:{uuid.uuid4().hex[:8]}"
+    # Concurrent requests across two limiter instances sharing Redis
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(
+            pool.map(
+                lambda i: (lim1 if i % 2 == 0 else lim2).check_limit(key, limit=4, window_seconds=2)[0],
+                range(8),
+            )
+        )
+    assert results.count(True) == 4
+    assert results.count(False) == 4
+
+    # Wait for TTL expiration
+    time.sleep(2.2)
+    assert lim1.check_limit(key, limit=4, window_seconds=2)[0] is True
+
+
+def test_isolated_backup_and_full_restoration(tmp_path: Path, monkeypatch):
+    import shutil
+    import sqlite3
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.config import get_settings
+    from app.database.connection import Base
+    from app.database.models import Document, User, Workspace
+    from app.services.bm25_cache import WorkspaceBM25Cache
+    from app.services.chunking_service import TextChunk
+    from app.services.vector_store import VectorStoreService
+
+    src_db = tmp_path / "src.db"
+    bak_db = tmp_path / "backup.db"
+    uploads_dir = tmp_path / "uploads"
+    bak_uploads = tmp_path / "backup_uploads"
+    chroma_dir = tmp_path / "chroma"
+    bm25_dir = tmp_path / "bm25"
+    uploads_dir.mkdir()
+
+    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", str(chroma_dir))
+    monkeypatch.setenv("BM25_DIRECTORY", str(bm25_dir))
+    get_settings.cache_clear()
+
+    # 1. Populate isolated DB, file, ChromaDB, and BM25
+    eng = create_engine(f"sqlite:///{src_db.as_posix()}")
+    Base.metadata.create_all(bind=eng)
+    Sess = sessionmaker(bind=eng)
+    db = Sess()
+    u = User(email="restore@example.com", full_name="Restore User", hashed_password="$2b$12$hashedvalue")
+    db.add(u)
+    db.flush()
+    ws = Workspace(owner_id=u.id, name="Restore WS")
+    db.add(ws)
+    db.flush()
+    doc_file = uploads_dir / "doc1.txt"
+    doc_file.write_text("Disaster recovery verification document.", encoding="utf-8")
+    doc = Document(
+        workspace_id=ws.id,
+        original_filename="doc1.txt",
+        file_type="txt",
+        file_size=38,
+        content_hash="abc123",
+        processing_status="completed",
+        chunk_count=1,
+        storage_path=str(doc_file),
+    )
+    db.add(doc)
+    db.commit()
+    ws_id, doc_id = ws.id, doc.id
+    db.close()
+    eng.dispose()
+
+    vs = VectorStoreService()
+    chunk = TextChunk(chunk_id=f"{doc_id}_c0", document_id=doc_id, filename="doc1.txt", text="Disaster recovery verification document.", chunk_index=0)
+    vs.upsert_chunks([chunk], [[0.8, 0.2, 0.0]], ws_id)
+    bm25_cache = WorkspaceBM25Cache()
+    bm25_cache.upsert_document_chunks(ws_id, doc_id, [{"chunk_id": chunk.chunk_id, "text": chunk.text, "metadata": {"document_id": doc_id}}])
+
+    # 2. Backup DB & uploads
+    c_src = sqlite3.connect(src_db)
+    c_bak = sqlite3.connect(bak_db)
+    c_src.backup(c_bak)
+    c_bak.close()
+    c_src.close()
+    shutil.copytree(uploads_dir, bak_uploads)
+
+    # 3. Simulate disaster: wipe DB, uploads, and BM25 snapshot
+    src_db.unlink()
+    shutil.rmtree(uploads_dir)
+    bm25_cache.invalidate_workspace(ws_id)
+
+    # 4. Restore DB & uploads, then reconstruct BM25 from ChromaDB
+    shutil.copy2(bak_db, src_db)
+    shutil.copytree(bak_uploads, uploads_dir)
+
+    eng2 = create_engine(f"sqlite:///{src_db.as_posix()}")
+    Sess2 = sessionmaker(bind=eng2)
+    db2 = Sess2()
+    restored_user = db2.query(User).filter(User.email == "restore@example.com").first()
+    restored_doc = db2.query(Document).filter(Document.id == doc_id).first()
+    assert restored_user is not None
+    assert restored_doc is not None and (uploads_dir / "doc1.txt").exists()
+    db2.close()
+    eng2.dispose()
+
+    rebuilt_chunks, rebuilt_bm25 = WorkspaceBM25Cache().get_or_build(
+        ws_id, lambda: vs.get_workspace_chunks(ws_id)
+    )
+    assert len(rebuilt_chunks) == 1 and rebuilt_bm25 is not None
+
+
 def test_embedding_service_fails_fast_without_api_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     from app.config import get_settings
