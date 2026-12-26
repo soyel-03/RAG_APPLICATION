@@ -79,11 +79,13 @@ async def upload_documents(
 
 @router.get("", response_model=List[DocumentOut])
 def list_documents(
+    limit: int = 100,
+    offset: int = 0,
     current_user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     repo = DocumentRepository(db)
-    docs = repo.list_by_workspace(current_user.workspace_id)
+    docs = repo.list_by_workspace(current_user.workspace_id, limit=limit, offset=offset)
     return [DocumentOut.model_validate(d) for d in docs]
 
 

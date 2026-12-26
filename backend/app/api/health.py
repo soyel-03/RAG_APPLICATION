@@ -25,6 +25,36 @@ def health():
     return {"status": "ok", "service": "DocuMind AI"}
 
 
+@router.get("/health/worker")
+def worker_health():
+    settings = get_settings()
+    counts = {"queued": 0, "processing": 0, "completed": 0, "failed": 0}
+    try:
+        from app.database.models import IngestionJob
+        from sqlalchemy import func
+
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(IngestionJob.status, func.count(IngestionJob.id))
+                .group_by(IngestionJob.status)
+                .all()
+            )
+            for status_name, cnt in rows:
+                counts[str(status_name)] = int(cnt)
+        finally:
+            db.close()
+    except Exception:
+        return {"status": "degraded", "worker_mode": settings.WORKER_MODE, "queue": counts}
+
+    return {
+        "status": "ok",
+        "worker_mode": settings.WORKER_MODE,
+        "concurrency": settings.INGESTION_WORKERS,
+        "queue": counts,
+    }
+
+
 @router.get("/ready")
 def ready():
     settings = get_settings()

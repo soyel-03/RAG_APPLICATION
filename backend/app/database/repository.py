@@ -69,11 +69,15 @@ class DocumentRepository:
             .first()
         )
 
-    def list_by_workspace(self, workspace_id: str) -> List[Document]:
+    def list_by_workspace(
+        self, workspace_id: str, limit: int = 100, offset: int = 0
+    ) -> List[Document]:
         return (
             self.db.query(Document)
             .filter(Document.workspace_id == workspace_id)
             .order_by(Document.created_at.desc())
+            .offset(max(0, offset))
+            .limit(min(max(1, limit), 200))
             .all()
         )
 
@@ -126,11 +130,15 @@ class ChatRepository:
             .first()
         )
 
-    def list_chats(self, workspace_id: str) -> List[ChatSession]:
+    def list_chats(
+        self, workspace_id: str, limit: int = 100, offset: int = 0
+    ) -> List[ChatSession]:
         return (
             self.db.query(ChatSession)
             .filter(ChatSession.workspace_id == workspace_id)
             .order_by(ChatSession.updated_at.desc())
+            .offset(max(0, offset))
+            .limit(min(max(1, limit), 200))
             .all()
         )
 

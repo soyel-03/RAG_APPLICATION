@@ -25,11 +25,13 @@ def create_chat(
 
 @router.get("", response_model=List[ChatOut])
 def list_chats(
+    limit: int = 100,
+    offset: int = 0,
     current_user: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     repo = ChatRepository(db)
-    chats = repo.list_chats(current_user.workspace_id)
+    chats = repo.list_chats(current_user.workspace_id, limit=limit, offset=offset)
     return [ChatOut.model_validate(c) for c in chats]
 
 

@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import auth, chat, chats, documents, health, summaries
 from app.config import get_settings
 from app.database.connection import init_db
+from app.middleware.observability import RequestObservabilityMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.security import SecurityHeadersMiddleware
 from app.services.job_queue import ingestion_queue
@@ -36,6 +37,7 @@ def create_app() -> FastAPI:
     )
 
     app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(RequestObservabilityMiddleware)
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,

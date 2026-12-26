@@ -42,6 +42,7 @@ export function DocumentManager({
   const [summary, setSummary] = useState<DocumentSummary | null>(null);
   const [summarizingId, setSummarizingId] = useState<string | null>(null);
   const [reprocessingId, setReprocessingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const handleReprocess = async (docId: string) => {
@@ -236,18 +237,40 @@ export function DocumentManager({
                   <button
                     onClick={() => handleReprocess(doc.id)}
                     disabled={reprocessingId === doc.id}
+                    aria-label={`Reprocess ${doc.original_filename}`}
                     title="Reprocess document"
                     className="rounded-lg border border-zinc-200 p-1.5 text-zinc-600 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${reprocessingId === doc.id ? "animate-spin" : ""}`} />
                   </button>
-                  <button
-                    onClick={() => onDelete(doc.id)}
-                    title="Delete document"
-                    className="rounded-lg border border-zinc-200 p-1.5 text-zinc-600 transition hover:border-red-300 hover:text-red-500 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  {confirmDeleteId === doc.id ? (
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          onDelete(doc.id);
+                        }}
+                        className="rounded-lg bg-red-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-500"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="rounded-lg border border-zinc-200 px-2 py-1 text-xs text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() => setConfirmDeleteId(doc.id)}
+                      aria-label={`Delete ${doc.original_filename}`}
+                      title="Delete document"
+                      className="rounded-lg border border-zinc-200 p-1.5 text-zinc-600 transition hover:border-red-300 hover:text-red-500 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             );

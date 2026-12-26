@@ -488,6 +488,16 @@ def test_bm25_disk_persistence_recovery_and_benchmark(tmp_path: Path, monkeypatc
     assert cached_ms <= cold_ms or cached_ms < 5.0
 
 
+def test_observability_request_id_and_worker_health():
+    with TestClient(app) as client:
+        r = client.get("/health/worker")
+        assert r.status_code == 200
+        assert "X-Request-ID" in r.headers
+        body = r.json()
+        assert body["status"] == "ok"
+        assert "queue" in body
+
+
 def test_embedding_service_fails_fast_without_api_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     from app.config import get_settings
