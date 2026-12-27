@@ -16,15 +16,8 @@ from app.utils.file_validation import sanitize_filename, validate_file_content
 from main import app
 
 
-def _register_user(client: TestClient, prefix: str) -> tuple[str, dict]:
-    email = f"{prefix}_{uuid.uuid4().hex[:8]}@example.com"
-    res = client.post(
-        "/api/auth/register",
-        json={"email": email, "full_name": f"User {prefix}", "password": "Password123!"},
-    )
-    assert res.status_code == 201, res.text
-    token = res.json()["access_token"]
-    return token, {"Authorization": f"Bearer {token}"}
+def _visitor_headers(prefix: str) -> dict:
+    return {"X-Workspace-ID": f"ws_{prefix}_{uuid.uuid4().hex[:16]}"}
 
 
 def test_file_validation_and_sanitization():
@@ -157,32 +150,34 @@ def test_hybrid_bm25_and_semantic_rag_pipeline():
     assert res_empty["citations"] == []
 
 
-def test_auth_and_cross_user_isolation(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", str(tmp_path / "chroma_auth"))
-    monkeypatch.setenv("UPLOAD_DIRECTORY", str(tmp_path / "uploads_auth"))
+def test_anonymous_workspace_and_cross_visitor_isolation(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", str(tmp_path / "chroma_anon"))
+    monkeypatch.setenv("UPLOAD_DIRECTORY", str(tmp_path / "uploads_anon"))
     from app.config import get_settings
     get_settings.cache_clear()
 
     with TestClient(app) as client:
-        # Unauthenticated requests must fail with 401
-        assert client.get("/api/documents").status_code == 401
-        assert client.get("/api/chats").status_code == 401
-        assert client.post("/api/chat", json={"question": "hi"}).status_code == 401
+        # Missing or invalid X-Workspace-ID must be rejected with 400
+        assert client.get("/api/documents").status_code == 400
+        assert client.get("/api/chats", headers={"X-Workspace-ID": "short"}).status_code == 400
+        assert client.post("/api/chat", json={"question": "hi"}).status_code == 400
+        # Auth endpoints no longer exist
+        assert client.post("/api/auth/login", json={"email": "a@b.com", "password": "x"}).status_code == 404
 
-        _, headers_a = _register_user(client, "alice")
-        _, headers_b = _register_user(client, "bob")
+        headers_a = _visitor_headers("alice")
+        headers_b = _visitor_headers("bob")
 
-        # User A creates a chat
+        # Visitor A creates a chat without login
         c = client.post("/api/chats", json={"title": "Alice Private Chat"}, headers=headers_a)
         assert c.status_code == 200
         chat_id = c.json()["id"]
 
-        # User B cannot read, rename, or delete User A's chat
+        # Visitor B cannot read, rename, or delete Visitor A's chat
         assert client.get(f"/api/chats/{chat_id}", headers=headers_b).status_code == 404
         assert client.patch(f"/api/chats/{chat_id}", json={"title": "Hacked"}, headers=headers_b).status_code == 404
         assert client.delete(f"/api/chats/{chat_id}", headers=headers_b).status_code == 404
 
-        # User A uploads a document (mock embedding so no external Gemini call needed)
+        # Visitor A uploads a document (mock embedding so no external Gemini call needed)
         import time
         with patch("app.services.job_queue.EmbeddingService.embed_texts", return_value=[[0.1, 0.2, 0.3]]):
             up = client.post(
@@ -193,7 +188,6 @@ def test_auth_and_cross_user_isolation(tmp_path: Path, monkeypatch):
             assert up.status_code == 202
             doc_id = up.json()["documents"][0]["id"]
 
-            # Poll background worker status until completed
             for _ in range(30):
                 st = client.get(f"/api/documents/{doc_id}/status", headers=headers_a)
                 assert st.status_code == 200
@@ -202,7 +196,7 @@ def test_auth_and_cross_user_isolation(tmp_path: Path, monkeypatch):
                 time.sleep(0.1)
             assert st.json()["processing_status"] == "completed"
 
-        # User B cannot see, check status, delete, or query User A's document
+        # Visitor B cannot see, check status, delete, or query Visitor A's document
         assert client.get("/api/documents", headers=headers_b).json() == []
         assert client.get(f"/api/documents/{doc_id}", headers=headers_b).status_code == 404
         assert client.get(f"/api/documents/{doc_id}/status", headers=headers_b).status_code == 404
@@ -216,77 +210,34 @@ def test_auth_and_cross_user_isolation(tmp_path: Path, monkeypatch):
             == 404
         )
 
-        # User A can delete their own document and chat
+        # Visitor A can delete their own document and chat
         assert client.delete(f"/api/documents/{doc_id}", headers=headers_a).status_code == 200
         assert client.delete(f"/api/chats/{chat_id}", headers=headers_a).status_code == 200
 
 
-def test_full_registration_login_persistence_and_jwt_validation():
-    from app.config import Settings
+def test_anonymous_workspace_persistence_across_requests():
     from app.database.connection import SessionLocal
-    from app.database.models import User
+    from app.database.models import Workspace
 
-    email = f"TestUser_{uuid.uuid4().hex[:8]}@Example.COM"
-    password = "StrongPassword123!"
+    headers = _visitor_headers("persist")
+    ws_id = headers["X-Workspace-ID"]
 
     with TestClient(app) as client:
-        # 1. Register user
-        reg = client.post(
-            "/api/auth/register",
-            json={"email": f"  {email}  ", "full_name": "Test User", "password": password},
-        )
-        assert reg.status_code == 201, reg.text
-        token = reg.json()["access_token"]
-        ws_id = reg.json()["user"]["workspace_id"]
+        r = client.post("/api/chats", json={"title": "Persisted Chat"}, headers=headers)
+        assert r.status_code == 200
+        chat_id = r.json()["id"]
 
-        # 2. Verify DB record & hashed password
-        db = SessionLocal()
-        try:
-            user_row = db.query(User).filter(User.email == email.lower().strip()).first()
-            assert user_row is not None
-            assert user_row.hashed_password != password
-            assert user_row.hashed_password.startswith("$2")
-        finally:
-            db.close()
+        # Same visitor header retrieves persisted chat
+        listed = client.get("/api/chats", headers=headers)
+        assert listed.status_code == 200
+        assert any(c["id"] == chat_id for c in listed.json())
 
-        # 3. Duplicate registration rejected (case-insensitive)
-        dup = client.post(
-            "/api/auth/register",
-            json={"email": email.lower(), "full_name": "Dup", "password": password},
-        )
-        assert dup.status_code == 409
-
-        # 4. Login with normalized email succeeds
-        login_ok = client.post(
-            "/api/auth/login",
-            json={"email": f" {email.lower()} ", "password": password},
-        )
-        assert login_ok.status_code == 200
-        assert login_ok.json()["user"]["workspace_id"] == ws_id
-
-        # 5. Wrong password rejected
-        login_bad = client.post(
-            "/api/auth/login",
-            json={"email": email, "password": "WrongPassword!"},
-        )
-        assert login_bad.status_code == 401
-
-        # 6. Session restoration via /api/auth/me
-        me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
-        assert me.status_code == 200
-        assert me.json()["email"] == email.lower().strip()
-
-        # 7. Invalid token rejected
-        bad_me = client.get("/api/auth/me", headers={"Authorization": "Bearer invalid.jwt.token"})
-        assert bad_me.status_code == 401
-
-    # 8. Production config requires persistent JWT_SECRET_KEY
-    prod_settings = Settings(ENVIRONMENT="production", JWT_SECRET_KEY="")
+    db = SessionLocal()
     try:
-        prod_settings.validate_production_config()
-        assert False, "Expected RuntimeError when JWT_SECRET_KEY is missing in production"
-    except RuntimeError:
-        pass
+        ws = db.query(Workspace).filter(Workspace.id == ws_id).first()
+        assert ws is not None
+    finally:
+        db.close()
 
 
 def test_atomic_job_claiming_and_expired_lease_recovery():
@@ -654,7 +605,7 @@ def test_ingestion_upload_compensating_cleanup_and_lease_loss(tmp_path: Path, mo
     get_settings.cache_clear()
 
     with TestClient(app) as client:
-        _, headers = _register_user(client, "failupload")
+        headers = _visitor_headers("failupload")
         with patch("app.api.documents.ingestion_queue.enqueue", side_effect=RuntimeError("Queue down")):
             res = client.post(
                 "/api/documents/upload",
@@ -708,7 +659,7 @@ def test_pagination_boundaries_and_sqlite_backup_restore(tmp_path: Path):
     import sqlite3
 
     with TestClient(app) as client:
-        _, headers = _register_user(client, "pageuser")
+        headers = _visitor_headers("pageuser")
         assert client.get("/api/documents?limit=0", headers=headers).status_code == 422
         assert client.get("/api/documents?limit=201", headers=headers).status_code == 422
         assert client.get("/api/documents?offset=-1", headers=headers).status_code == 422

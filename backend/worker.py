@@ -29,7 +29,6 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
 
     settings = get_settings()
-    settings.validate_production_config()
     init_db()
     ingestion_queue.start(force_embedded=True)
     logger.info("Standalone ingestion worker started (concurrency=%d).", settings.INGESTION_WORKERS)

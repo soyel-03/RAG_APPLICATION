@@ -18,8 +18,7 @@
 
 - Set `REDIS_URL=redis://...` (or `rediss://...` for TLS) to enable atomic Lua-script (`INCR` + `EXPIRE`) rate limiting across multiple API instances.
 - Configure `TRUSTED_PROXIES` (comma-separated IPs/CIDRs or `*` behind a known reverse proxy) so `X-Forwarded-For` is only honored from trusted proxies.
-- `AUTH_RATE_LIMIT_PER_MINUTE` (default `20`) protects `/api/auth/login` and `/api/auth/register` separately from `RATE_LIMIT_REQUESTS_PER_MINUTE` (default `60`).
-- Set `RATE_LIMIT_FAIL_CLOSED_AUTH=true` if auth endpoints must return `503` when Redis is unreachable; otherwise, or when `REDIS_URL` is unset (local dev), the app falls back to a bounded single-instance in-memory sliding window (not distributed across replicas).
+- `RATE_LIMIT_REQUESTS_PER_MINUTE` (default `60`) protects API endpoints per client IP. When `REDIS_URL` is unset (local dev), the app falls back to a bounded single-instance in-memory sliding window (not distributed across replicas).
 
 ---
 
@@ -48,7 +47,7 @@ python -c "import sqlite3; src=sqlite3.connect('/app/storage/documind.db'); dst=
 1. Restore PostgreSQL (`pg_restore`) or SQLite backup file, and restore `/app/storage/uploads`.
 2. Delete stale `/app/storage/bm25/*.json` if needed—BM25 snapshots reconstruct automatically from ChromaDB on first query.
 3. If ChromaDB was lost, trigger `POST /api/documents/{document_id}/reprocess` for stored documents.
-4. Verify `GET /ready` (`database: true`, `chromadb: true`, `jwt_configured: true`) and `GET /health/worker` (`status: "ok"`, `active_workers >= 1`).
+4. Verify `GET /ready` (`database: true`, `chromadb: true`) and `GET /health/worker` (`status: "ok"`, `active_workers >= 1`).
 
 ---
 

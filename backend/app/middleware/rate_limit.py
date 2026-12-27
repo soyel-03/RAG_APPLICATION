@@ -143,24 +143,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         client_ip = extract_client_ip(request, settings.trusted_proxies_set)
         window_bucket = int(time.time() // 60)
 
-        if path in {"/api/auth/login", "/api/auth/register"}:
-            allowed, unavailable = self.limiter.check_limit(
-                bucket_key=f"rl:auth:{client_ip}:{window_bucket}",
-                limit=settings.AUTH_RATE_LIMIT_PER_MINUTE,
-                window_seconds=60,
-                fail_closed=settings.RATE_LIMIT_FAIL_CLOSED_AUTH,
-            )
-            if unavailable:
-                return JSONResponse(
-                    status_code=503,
-                    content={"detail": "Authentication rate-limit backend unavailable. Please try again."},
-                )
-            if not allowed:
-                return JSONResponse(
-                    status_code=429,
-                    content={"detail": "Too many authentication attempts. Please wait a minute and try again."},
-                )
-
         allowed, _ = self.limiter.check_limit(
             bucket_key=f"rl:api:{client_ip}:{window_bucket}",
             limit=settings.RATE_LIMIT_REQUESTS_PER_MINUTE,

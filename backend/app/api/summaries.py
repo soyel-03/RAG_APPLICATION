@@ -4,9 +4,9 @@ from sqlalchemy.orm import Session
 from app.database.connection import get_db
 from app.database.repository import DocumentRepository
 from app.schemas.document import DocumentSummaryOut
-from app.services.auth_service import AuthContext, get_current_user
 from app.services.llm_service import LLMService
 from app.services.summary_service import SummaryService
+from app.services.workspace_service import WorkspaceContext, get_workspace_context
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -16,11 +16,11 @@ router = APIRouter(prefix="/api/documents", tags=["Summarisation"])
 @router.post("/{document_id}/summarize", response_model=DocumentSummaryOut)
 def summarize_document(
     document_id: str,
-    current_user: AuthContext = Depends(get_current_user),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ):
     repo = DocumentRepository(db)
-    doc = repo.get(document_id, current_user.workspace_id)
+    doc = repo.get(document_id, ctx.workspace_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
     if doc.processing_status != "completed":

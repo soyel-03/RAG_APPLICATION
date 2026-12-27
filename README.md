@@ -2,11 +2,11 @@
 
 **Upload. Understand. Ask. Discover.**
 
-DocuMind AI is a full-stack Retrieval-Augmented Generation (RAG) application that lets authenticated users upload documents (PDF, DOCX, TXT, Markdown, PNG, JPG) into private workspaces, index them into ChromaDB using Google Gemini embeddings, and ask natural-language questions through a clean, answer-focused chat interface.
+DocuMind AI is a full-stack Retrieval-Augmented Generation (RAG) application that lets users open the app immediately without login, upload documents (PDF, DOCX, TXT, Markdown, PNG, JPG) into isolated per-visitor workspaces, index them into ChromaDB using Google Gemini embeddings, and ask natural-language questions through a clean, answer-focused chat interface.
 
 ## Features
 
-- **User Authentication & Private Workspaces**: Email/password registration and login with `bcrypt` hashing, persistent JWT sessions, and strict per-user workspace isolation across SQLite/PostgreSQL, ChromaDB, and uploaded files.
+- **Instant Anonymous Workspaces**: No login or signup required; each visitor's browser receives an isolated workspace ID (`X-Workspace-ID`) with strict per-workspace data isolation across SQLite/PostgreSQL, ChromaDB, BM25 snapshots, and uploaded files.
 - **Multi-format Document Ingestion**: PDF (PyMuPDF), DOCX (python-docx), TXT/MD, and scanned PDFs/images via Tesseract OCR.
 - **Durable Background Worker Queue**: DB-backed `ingestion_jobs` queue with atomic job claiming, lease renewal heartbeats, crash recovery, bounded retries, and support for either `embedded` mode or a standalone worker (`python worker.py` with `WORKER_MODE=external`).
 - **Hybrid RAG Retrieval**: Combines ChromaDB cosine similarity search with a persistent, incrementally updated workspace BM25 lexical index and relevance reranking.
@@ -23,7 +23,7 @@ python -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
 copy .env.example .env
-# Edit .env and add your GEMINI_API_KEY and JWT_SECRET_KEY
+# Edit .env and add your GEMINI_API_KEY from https://aistudio.google.com/apikey
 uvicorn main:app --reload --port 8000
 ```
 
@@ -65,7 +65,7 @@ npm run build
 ## Deployment
 
 - **Frontend (Vercel)**: Deploy `documind-ai/frontend` with `NEXT_PUBLIC_API_URL` pointing to your Render backend URL.
-- **Backend (Render)**: Deploy `documind-ai/backend` using `Dockerfile` with `ENVIRONMENT=production`, a strong `JWT_SECRET_KEY`, `GEMINI_API_KEY`, `CORS_ORIGINS`, and either:
+- **Backend (Render)**: Deploy `documind-ai/backend` using `Dockerfile` with `ENVIRONMENT=production`, `GEMINI_API_KEY`, `CORS_ORIGINS`, and either:
   - A **Persistent Disk** mounted at `/app/storage` (`CHROMA_PERSIST_DIRECTORY=/app/storage/chroma`, `UPLOAD_DIRECTORY=/app/storage/uploads`, `DATABASE_URL=sqlite:////app/storage/documind.db`), or
   - Managed **PostgreSQL** via `DATABASE_URL` plus `/app/storage` for uploads/ChromaDB/BM25 snapshots.
   - For separate API + worker scaling on a shared `/app/storage` disk + Postgres, set `WORKER_MODE=external` on the web service and run `python worker.py` on a Render Background Worker.

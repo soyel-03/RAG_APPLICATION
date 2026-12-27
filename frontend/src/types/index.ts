@@ -1,17 +1,3 @@
-export interface UserProfile {
-  id: string;
-  email: string;
-  full_name: string;
-  workspace_id: string;
-  created_at: string;
-}
-
-export interface AuthResponse {
-  access_token: string;
-  token_type: string;
-  user: UserProfile;
-}
-
 export interface DocumentStatusItem {
   id: string;
   processing_status: "uploaded" | "processing" | "completed" | "failed";

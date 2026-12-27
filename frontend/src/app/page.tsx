@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, Menu } from "lucide-react";
+import { Menu } from "lucide-react";
 import {
   askQuestion,
   createChat,
@@ -9,13 +9,10 @@ import {
   deleteDocument,
   fetchChatDetail,
   fetchChats,
-  fetchCurrentUser,
   fetchDocuments,
   fetchSettings,
-  getStoredToken,
   renameChat,
   reprocessDocument,
-  setStoredToken,
   summarizeDocument,
   uploadDocuments,
 } from "@/lib/api";
@@ -25,18 +22,13 @@ import {
   ChatMessage,
   ChatSession,
   DocumentItem,
-  UserProfile,
 } from "@/types";
-import { AuthScreen } from "@/components/AuthScreen";
 import { Sidebar } from "@/components/Sidebar";
 import { ChatInterface } from "@/components/ChatInterface";
 import { DocumentManager } from "@/components/DocumentManager";
 import { SettingsModal } from "@/components/SettingsModal";
 
 export default function HomePage() {
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [authChecking, setAuthChecking] = useState(true);
-
   const [chats, setChats] = useState<ChatSession[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -70,21 +62,7 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) {
-      setAuthChecking(false);
-      return;
-    }
-    fetchCurrentUser()
-      .then((profile) => {
-        setUser(profile);
-        return loadWorkspaceData();
-      })
-      .catch(() => {
-        setStoredToken(null);
-        setUser(null);
-      })
-      .finally(() => setAuthChecking(false));
+    loadWorkspaceData();
   }, [loadWorkspaceData]);
 
   // Poll background processing status for any documents in 'uploaded' or 'processing'
@@ -106,21 +84,6 @@ export default function HomePage() {
 
     return () => clearInterval(timer);
   }, [hasPendingDocs]);
-
-  const handleAuthenticated = async (profile: UserProfile) => {
-    setUser(profile);
-    await loadWorkspaceData();
-  };
-
-  const handleLogout = () => {
-    setStoredToken(null);
-    setUser(null);
-    setChats([]);
-    setDocuments([]);
-    setMessages([]);
-    setActiveChatId(null);
-    setSelectedDocIds([]);
-  };
 
   const handleSelectChat = async (chatId: string) => {
     setActiveChatId(chatId);
@@ -208,7 +171,6 @@ export default function HomePage() {
         prev.map((m) => (m.id === tempId ? persistedUserMsg : m)).concat(assistantMsg)
       );
     } catch (err) {
-      // Remove optimistic user message on failure so failed prompts don't linger
       setMessages((prev) => prev.filter((m) => m.id !== tempId));
       setChatError(err instanceof Error ? err.message : "Failed to generate answer");
     } finally {
@@ -245,24 +207,11 @@ export default function HomePage() {
     );
   };
 
-  if (authChecking) {
-    return (
-      <div className="flex h-screen items-center justify-center bg-zinc-50 dark:bg-zinc-950">
-        <Loader2 className="h-6 w-6 animate-spin text-indigo-500" />
-      </div>
-    );
-  }
-
-  if (!user) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
-  }
-
   return (
     <div className="flex h-screen overflow-hidden bg-zinc-50 dark:bg-zinc-950">
       {/* Desktop Sidebar */}
       <div className="hidden md:block">
         <Sidebar
-          user={user}
           chats={chats}
           activeChatId={activeChatId}
           activeView={activeView}
@@ -272,7 +221,6 @@ export default function HomePage() {
           onRenameChat={handleRenameChat}
           onDeleteChat={handleDeleteChat}
           onOpenSettings={() => setSettingsOpen(true)}
-          onLogout={handleLogout}
           documentCount={documents.length}
         />
       </div>
@@ -286,7 +234,6 @@ export default function HomePage() {
           />
           <div className="relative z-10 h-full">
             <Sidebar
-              user={user}
               chats={chats}
               activeChatId={activeChatId}
               activeView={activeView}
@@ -299,7 +246,6 @@ export default function HomePage() {
               onRenameChat={handleRenameChat}
               onDeleteChat={handleDeleteChat}
               onOpenSettings={() => setSettingsOpen(true)}
-              onLogout={handleLogout}
               documentCount={documents.length}
             />
           </div>

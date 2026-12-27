@@ -12,7 +12,6 @@ DEFAULT_STORAGE_DIR = (
     if (BACKEND_DIR / "storage").exists() or BACKEND_DIR == Path("/app")
     else BACKEND_DIR.parent / "storage"
 )
-_DEV_FALLBACK_JWT_SECRET = "documind-local-dev-secret-change-in-production"
 
 
 def _resolve_storage_path(raw_path: str, default_subpath: str) -> str:
@@ -66,11 +65,6 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_TIMEOUT_SECONDS: int = 45
 
-    # Authentication (JWT)
-    JWT_SECRET_KEY: str = ""
-    JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080  # 7 days
-
     # Storage & Databases
     CHROMA_PERSIST_DIRECTORY: str = ""
     CHROMA_COLLECTION_NAME: str = "documind_chunks"
@@ -104,8 +98,6 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
     REDIS_URL: str = ""
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 60
-    AUTH_RATE_LIMIT_PER_MINUTE: int = 20
-    RATE_LIMIT_FAIL_CLOSED_AUTH: bool = False
     TRUSTED_PROXIES: str = ""
 
     # OCR
@@ -135,16 +127,6 @@ class Settings(BaseSettings):
         return _resolve_database_url(self.DATABASE_URL)
 
     @property
-    def jwt_secret(self) -> str:
-        if self.JWT_SECRET_KEY and len(self.JWT_SECRET_KEY.strip()) >= 16:
-            return self.JWT_SECRET_KEY.strip()
-        if self.is_production:
-            raise RuntimeError(
-                "JWT_SECRET_KEY must be set (min 16 chars) in production so user sessions persist across restarts."
-            )
-        return _DEV_FALLBACK_JWT_SECRET
-
-    @property
     def cors_origins_list(self) -> List[str]:
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
@@ -155,9 +137,6 @@ class Settings(BaseSettings):
     @property
     def max_upload_size_bytes(self) -> int:
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-
-    def validate_production_config(self) -> None:
-        _ = self.jwt_secret
 
     def ensure_directories(self) -> None:
         Path(self.resolved_chroma_dir).mkdir(parents=True, exist_ok=True)

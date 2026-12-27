@@ -9,12 +9,12 @@ from app.database.connection import get_db
 from app.database.repository import ChatRepository, DocumentRepository
 from app.schemas.chat import CitationOut
 from app.schemas.message import ChatQuestionRequest, ChatQuestionResponse
-from app.services.auth_service import AuthContext, get_current_user
 from app.services.embedding_service import EmbeddingService
 from app.services.llm_service import LLMService
 from app.services.rag_service import RAGService
 from app.services.retrieval_service import RetrievalService
 from app.services.vector_store import VectorStoreService
+from app.services.workspace_service import WorkspaceContext, get_workspace_context
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -24,13 +24,13 @@ router = APIRouter(prefix="/api/chat", tags=["RAG Chat"])
 @router.post("", response_model=ChatQuestionResponse)
 async def ask_question(
     payload: ChatQuestionRequest,
-    current_user: AuthContext = Depends(get_current_user),
+    ctx: WorkspaceContext = Depends(get_workspace_context),
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
     chat_repo = ChatRepository(db)
     doc_repo = DocumentRepository(db)
-    workspace_id = current_user.workspace_id
+    workspace_id = ctx.workspace_id
 
     # Verify any requested document_ids belong to this authenticated user's workspace
     if payload.document_ids:
